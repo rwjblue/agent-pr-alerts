@@ -1,0 +1,16 @@
+{
+  "name": "@rwjblue/pi-agent-pr-alerts",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Watch GitHub PRs and issues in the Pi chat that registered them",
+  "type": "module",
+  "keywords": ["pi-package"],
+  "engines": { "node": ">=22.19.0" },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}

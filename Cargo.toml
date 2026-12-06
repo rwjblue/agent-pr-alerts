@@ -1,0 +1,21 @@
+[package]
+name = "agent-pr-alerts"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A local GitHub watchlist and durable inbox for coding agents"
+repository = "https://github.com/rwjblue/agent-pr-alerts"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+clap = { version = "4.5", features = ["derive"] }
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "time", "signal", "process", "sync"] }
+
+[dev-dependencies]
+tempfile = "3"
