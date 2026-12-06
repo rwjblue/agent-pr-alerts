@@ -43,7 +43,7 @@ After installing the CLI, install the [Pi package](https://www.npmjs.com/package
 pi install npm:@rwjblue/pi-agent-pr-alerts
 ```
 
-This includes the skill below; don't install it separately. If Pi can't find
+This package includes the skill; don't install it separately. If Pi can't find
 the CLI on `PATH`, set `AGENT_PR_ALERTS_BIN` to the binary's absolute path before
 launching Pi. Remove any previous local install of the extension to avoid
 loading it twice.
@@ -63,19 +63,36 @@ inbox. A new chat or fork has a separate inbox, even in the same checkout.
 
 ## Other coding agents
 
-Install the portable skill with the [skills CLI](https://skills.sh/docs/cli)
-(requires Node.js 22.20 or later):
+Install the portable skill from the binary. No Node.js, GitHub credentials,
+or network access is needed for this step:
 
 ```sh
-npx skills add rwjblue/agent-pr-alerts@v0.1.0 -g
+agent-pr-alerts skill install
 ```
 
-The installer selects the only skill in the release. Follow its prompts if it
-asks which agents to install for, or add `-a codex` (or another
-[supported agent ID](https://github.com/vercel-labs/skills/blob/main/docs/agents.md#supported-agents))
-to select one explicitly. For a manual install, copy the
-[tagged skill directory](https://github.com/rwjblue/agent-pr-alerts/tree/v0.1.0/skills/agent-pr-alerts)
-into your agent's skills directory.
+This installs `~/.agents/skills/agent-pr-alerts/SKILL.md` for Codex, OpenCode,
+Gemini CLI, and Pi without the package above. If `~/.claude` already exists,
+it also installs the same stub in `~/.claude/skills` for Claude Code.
+
+To install in just one location, pass its skills root with `--dir`. For
+example, use `--dir "$CLAUDE_CONFIG_DIR/skills"` for a custom Claude profile.
+OpenCode can read both default roots; use `--dir ~/.agents/skills` if you
+want only the shared copy. If both paths resolve to the same skills root,
+the installer writes it once.
+
+The installer prints where it wrote each file and refuses to replace an
+existing different file or a link at the skill directory or file. It tries
+both default locations even if one has a conflict. If you previously
+installed the full skill, move it aside or remove it using its original
+installer first.
+To uninstall a native install, remove the `SKILL.md` at the printed path and
+its empty `agent-pr-alerts` directory. This leaves your watches and inbox intact.
+
+The skill reads its guide from `agent-pr-alerts skill show`, so upgrading the
+binary updates the guide without reinstalling the skill. If your binary is
+pinned to `0.1.0`, which predates `skill install`, use the
+[tagged portable skill](https://github.com/rwjblue/agent-pr-alerts/tree/v0.1.0/skills/agent-pr-alerts)
+with a manual copy or `npx skills add rwjblue/agent-pr-alerts@v0.1.0 -g`.
 
 Start a new chat or reload skills, then ask:
 

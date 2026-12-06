@@ -10,6 +10,10 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - Check what changed before upgrading in the GitHub release notes or in
   `CHANGELOG.md` shipped with the Pi extension.
   ([#3](https://github.com/rwjblue/agent-pr-alerts/pull/3))
+- Install the agent skill offline with `agent-pr-alerts skill install`. The
+  skill reads its guide from the installed CLI, so upgrades keep the
+  instructions current.
+  ([#4](https://github.com/rwjblue/agent-pr-alerts/pull/4))
 
 ## [0.1.0] - 2026-12-06
 
