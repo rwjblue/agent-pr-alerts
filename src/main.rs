@@ -1,0 +1,480 @@
+use agent_pr_alerts::{
+    model::{self, DEFAULT_CONSUMER, Delivery, Group, Selector, Until, Watch},
+    protocol::{self, Frame, Request},
+    service::{self, Paths, Start},
+};
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
+use std::io::{self, Write};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Register, list, or stop expiring watches.
+    Watch {
+        #[command(subcommand)]
+        command: WatchCommand,
+    },
+    /// Read or acknowledge a consumer's durable inbox.
+    Events {
+        #[command(subcommand)]
+        command: EventCommand,
+    },
+    /// Inspect or explicitly control the on-demand background service.
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
+    /// Show polling coverage, GitHub quota, and local service diagnostics.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum WatchCommand {
+    /// Watch a GitHub URL or owner/repo#number; starts the service if needed.
+    Add {
+        target: String,
+        #[arg(long,default_value=DEFAULT_CONSUMER)]
+        consumer: String,
+        /// Duration (1s–7d); repeated adds don't renew the watch.
+        #[arg(long,default_value="7d",value_parser=model::ttl)]
+        ttl: i64,
+        #[arg(long, value_enum, default_value = "terminal")]
+        until: Until,
+        /// Restrict inbox notices to these groups; default is all.
+        #[arg(long, value_enum, value_delimiter = ',')]
+        events: Vec<Group>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List active watches (or include stopped ones with --history).
+    List {
+        #[arg(long,default_value=DEFAULT_CONSUMER)]
+        consumer: String,
+        #[arg(long)]
+        history: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop a watch by target or watch ID, scoped to its consumer.
+    Remove {
+        target_or_id: String,
+        #[arg(long,default_value=DEFAULT_CONSUMER)]
+        consumer: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum EventCommand {
+    /// List pending deliveries without acknowledging them.
+    Inbox {
+        #[arg(long,default_value=DEFAULT_CONSUMER)]
+        consumer: String,
+        #[arg(long,default_value_t=30,value_parser=clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
+        #[arg(long)]
+        history: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show pending delivery and active watch counts as JSON.
+    Count {
+        #[arg(long,default_value=DEFAULT_CONSUMER)]
+        consumer: String,
+    },
+    /// Stream pending then live deliveries as JSON Lines. Exits when there's no active watch.
+    Follow {
+        #[arg(long,default_value=DEFAULT_CONSUMER)]
+        consumer: String,
+    },
+    /// Show a delivery and, for a comment/review, fetch its current body.
+    Show {
+        id: i64,
+        #[arg(long,default_value=DEFAULT_CONSUMER)]
+        consumer: String,
+        /// Return local event metadata only.
+        #[arg(long)]
+        metadata_only: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Acknowledge one or more delivery IDs.
+    Ack {
+        #[arg(required = true)]
+        ids: Vec<i64>,
+        #[arg(long,default_value=DEFAULT_CONSUMER)]
+        consumer: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceCommand {
+    /// Run the service in the foreground (not required before adding watches).
+    Run {
+        #[arg(long, hide = true)]
+        detached: bool,
+    },
+    /// Start or resume polling previously registered watches.
+    Start {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop without deleting watches or their queued deliveries.
+    Stop {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show service status without starting it.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> std::process::ExitCode {
+    match execute(Cli::parse()).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err)
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            std::process::ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("agent-pr-alerts: {err:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn output(value: &Value) -> Result<()> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, value)?;
+    writeln!(out)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn text(text: &str) -> Result<()> {
+    writeln!(io::stdout().lock(), "{text}")?;
+    Ok(())
+}
+
+fn safe(s: &str) -> String {
+    s.chars()
+        .filter(|&c| {
+            !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+        })
+        .collect()
+}
+
+fn watch_line(w: &Watch) -> String {
+    let status = if let Some(reason) = &w.end_reason {
+        reason.clone()
+    } else if let Some(state) = w.state {
+        format!("{state:?}").to_ascii_lowercase()
+    } else {
+        "initializing".into()
+    };
+    let mut s = format!(
+        "#{} {} [{status}] until {}",
+        w.id,
+        w.target.url(),
+        model::iso(w.expires_at)
+    );
+    if w.finalizing_until.is_some() {
+        s.push_str("; finishing review sweep");
+    }
+    if w.final_incomplete {
+        s.push_str("; final sweep incomplete");
+    }
+    if !w.failing_checks.is_empty() {
+        s.push_str(&format!("; {} failing check(s)", w.failing_checks.len()));
+    }
+    if let Some(error) = &w.last_error {
+        s.push_str(&format!("; delayed: {}", safe(error)));
+    }
+    s
+}
+
+fn event_line(e: &Delivery) -> String {
+    let hint = e.details["name"]
+        .as_str()
+        .or_else(|| e.details["verdict"].as_str())
+        .or_else(|| e.details["path"].as_str())
+        .or_else(|| e.details["author"].as_str());
+    format!(
+        "#{} {} — {}{}",
+        e.id,
+        e.target_url,
+        e.kind.label(),
+        hint.map(|s| format!(" ({})", safe(s))).unwrap_or_default()
+    )
+}
+
+async fn required(paths: &Paths, start: Start, req: Request) -> Result<Value> {
+    match service::request(paths, start, req).await? {
+        Some(v) => Ok(v),
+        None if paths.stopped() => bail!("service was stopped; use service start to resume it"),
+        None => bail!("no local watches or deliveries; use watch add first"),
+    }
+}
+
+async fn execute(cli: Cli) -> Result<()> {
+    let p = Paths::new()?;
+    match cli.command {
+        Action::Watch { command } => match command {
+            WatchCommand::Add {
+                target,
+                consumer,
+                ttl,
+                until,
+                events,
+                json,
+            } => {
+                target.parse::<Selector>()?;
+                model::consumer(&consumer)?;
+                let value = required(
+                    &p,
+                    Start::Resume,
+                    Request::Add {
+                        target,
+                        consumer,
+                        ttl,
+                        until,
+                        groups: events,
+                    },
+                )
+                .await?;
+                if json {
+                    output(&value)?
+                } else {
+                    text(&watch_line(&serde_json::from_value(value)?))?
+                }
+            }
+            WatchCommand::List {
+                consumer,
+                history,
+                json,
+            } => {
+                model::consumer(&consumer)?;
+                let value =
+                    service::request(&p, Start::Existing, Request::List { consumer, history })
+                        .await?;
+                if value.is_none() && p.stopped() {
+                    bail!("service was stopped; use service start to resume it");
+                }
+                let value = value.unwrap_or_else(|| json!([]));
+                if json {
+                    output(&value)?
+                } else {
+                    let watches: Vec<Watch> = serde_json::from_value(value)?;
+                    if watches.is_empty() {
+                        text("No matching watches.")?;
+                    }
+                    for w in watches {
+                        text(&watch_line(&w))?;
+                    }
+                }
+            }
+            WatchCommand::Remove {
+                target_or_id,
+                consumer,
+                json,
+            } => {
+                model::consumer(&consumer)?;
+                let value = service::request(
+                    &p,
+                    Start::Existing,
+                    Request::Remove {
+                        target: target_or_id,
+                        consumer,
+                    },
+                )
+                .await?;
+                if value.is_none() && p.stopped() {
+                    bail!("service was stopped; use service start to resume it");
+                }
+                let v = value.unwrap_or_else(|| json!({"removed":false}));
+                if json {
+                    output(&v)?
+                } else {
+                    text(if v["removed"] == true {
+                        "Watch removed; queued deliveries retained."
+                    } else {
+                        "No matching watch."
+                    })?
+                }
+            }
+        },
+        Action::Events { command } => match command {
+            EventCommand::Inbox {
+                consumer,
+                limit,
+                history,
+                json,
+            } => {
+                model::consumer(&consumer)?;
+                let value = service::request(
+                    &p,
+                    Start::Existing,
+                    Request::Inbox {
+                        consumer,
+                        limit,
+                        history,
+                    },
+                )
+                .await?;
+                if value.is_none() && p.stopped() {
+                    bail!("service was stopped; use service start to resume it");
+                }
+                let v = value.unwrap_or_else(|| json!([]));
+                if json {
+                    output(&v)?
+                } else {
+                    let items: Vec<Delivery> = serde_json::from_value(v)?;
+                    if items.is_empty() {
+                        text("No matching deliveries.")?;
+                    }
+                    for e in items {
+                        text(&event_line(&e))?;
+                    }
+                }
+            }
+            EventCommand::Count { consumer } => {
+                model::consumer(&consumer)?;
+                let v = service::request(&p, Start::Existing, Request::Count { consumer })
+                    .await?
+                    .unwrap_or_else(|| json!({"unread":0,"active_watches":0}));
+                output(&v)?;
+            }
+            EventCommand::Follow { consumer } => {
+                model::consumer(&consumer)?;
+                if let Some(mut reader) = service::follow(&p, consumer).await? {
+                    loop {
+                        match protocol::response(&mut reader).await? {
+                            Some(Frame::Event { delivery }) => {
+                                output(&serde_json::to_value(delivery)?)?
+                            }
+                            Some(Frame::End) => break,
+                            Some(Frame::Error { message }) => bail!("{message}"),
+                            _ => bail!("local event stream disconnected"),
+                        }
+                    }
+                }
+            }
+            EventCommand::Show {
+                consumer,
+                id,
+                metadata_only,
+                json,
+            } => {
+                let v = required(
+                    &p,
+                    Start::Existing,
+                    Request::Show {
+                        consumer,
+                        id,
+                        body: !metadata_only,
+                    },
+                )
+                .await?;
+                if json {
+                    output(&v)?
+                } else {
+                    let entry: Delivery = serde_json::from_value(v["delivery"].clone())?;
+                    text(&event_line(&entry))?;
+                    if let Some(url) = entry.details["url"].as_str() {
+                        text(&safe(url))?;
+                    }
+                    if let Some(body) = v["body"].as_str() {
+                        for line in body.lines() {
+                            text(&safe(line))?;
+                        }
+                    }
+                    if let Some(error) = v["body_unavailable"].as_str() {
+                        text(&format!("Body unavailable: {}", safe(error)))?;
+                    }
+                }
+            }
+            EventCommand::Ack {
+                consumer,
+                ids,
+                json,
+            } => {
+                let v = required(&p, Start::Existing, Request::Ack { consumer, ids }).await?;
+                if json {
+                    output(&v)?
+                } else {
+                    text("Acknowledged.")?;
+                }
+            }
+        },
+        Action::Service {
+            command: ServiceCommand::Run { detached },
+        } => service::run(p, detached).await?,
+        Action::Service {
+            command: ServiceCommand::Start { json },
+        } => {
+            let v = required(&p, Start::Resume, Request::Status).await?;
+            if json {
+                output(&v)?
+            } else {
+                text("Service started (exits when there are no watches).")?;
+            }
+        }
+        Action::Service {
+            command: ServiceCommand::Stop { json },
+        } => {
+            let v = service::request(&p, Start::Never, Request::Stop)
+                .await?
+                .unwrap_or_else(|| json!({"stopped":false}));
+            if json {
+                output(&v)?
+            } else {
+                text(if v["stopped"] == true {
+                    "Service stopped; watches retained."
+                } else {
+                    "Service is not running."
+                })?;
+            }
+        }
+        Action::Doctor { json }
+        | Action::Service {
+            command: ServiceCommand::Status { json },
+        } => {
+            let v=service::request(&p,Start::Never,Request::Status).await?.unwrap_or_else(||json!({"running":false,"explicitly_stopped":p.stopped(),"state_dir":p.state}));
+            if json {
+                output(&v)?
+            } else if v["running"] != true {
+                text(if p.stopped() {
+                    "Service stopped. Run service start or add a new watch."
+                } else {
+                    "Service is not running. The first watch starts it."
+                })?;
+                text(&format!("State: {}", p.state.display()))?;
+            } else {
+                for line in serde_json::to_string_pretty(&v)?.lines() {
+                    text(&safe(line))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}

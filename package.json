@@ -1,0 +1,16 @@
+{
+  "name": "agent-pr-alerts-workspace",
+  "private": true,
+  "type": "module",
+  "workspaces": ["packages/pi"],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@types/node": "26.6.11",
+    "typebox": "1.4.8",
+    "typescript": "6.0.3"
+  }
+}
