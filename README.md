@@ -1,87 +1,170 @@
 # Agent PR Alerts
 
-Watch GitHub PRs and issues and send comments, reviews, CI updates, and state changes to the coding chat that asked. One local service polls each target, even when several chats watch it. Delivery is durable and scoped to a named inbox. No webhook, hosted service, or GitHub write access is required.
+**Bring PR feedback back to the coding chat that knows the change.** Ask your
+agent to watch a GitHub pull request or issue, then move on. New reviews,
+comments, CI failures, and state changes go into an inbox for that chat. When
+you come back, ask “What did the reviewer ask me to change?” without refreshing
+GitHub or explaining the change again.
 
-## Try it from this checkout
+**No agent loop to keep running.** A local service polls GitHub and shares each
+poll across chats watching the same target. Polling uses no model tokens. In Pi,
+you get a notice and unread count without starting a model turn; if the chat
+is closed, the updates wait in its inbox. No webhook, hosted service, or GitHub
+write access is required.
 
-With [mise](https://mise.jdx.dev/) and a GitHub credential:
+## Install the CLI
 
-```sh
-mise trust
-mise run build
-export PATH="$PWD/target/debug:$PATH"
-
-# Optional: keep this trial separate from your normal watches.
-export AGENT_PR_ALERTS_STATE_DIR="$(mktemp -d /tmp/agent-pr-alerts.XXXXXX)"
-gh auth status --hostname github.com  # or set a read-only token in your environment
-
-# Replace these placeholders with an open PR you can read.
-agent-pr-alerts watch add 'OWNER/REPO#42' --consumer trial --ttl 30m
-agent-pr-alerts doctor
-agent-pr-alerts events follow --consumer trial
-```
-
-`watch add` starts the service. Wait for `doctor` to report a successful scan, then create a **new** comment on a PR or issue you control to test live delivery. Existing activity seeds the watch; it isn't dumped into the inbox. A second `watch add` for the same target with a different `--consumer` gets its own copy of subsequent updates. Exit `events follow` with Ctrl-C; the watch continues in the background.
-
-After the first release is published, install the native CLI without a Rust or Node toolchain:
+Install the prebuilt binary with [mise](https://mise.jdx.dev/) on **Apple Silicon
+macOS** or **Linux x86-64**. No Rust or Node toolchain is needed for the CLI.
 
 ```sh
 mise use -g github:rwjblue/agent-pr-alerts@latest
-# Or pin a release: mise use -g github:rwjblue/agent-pr-alerts@0.1.0
+agent-pr-alerts --version
 ```
 
-The initial release platforms are **macOS arm64** and **Linux x64**. `mise install github:rwjblue/agent-pr-alerts@0.1.0` downloads without selecting the binary on PATH.
+If mise's minimum release age hides a fresh version from `@latest`, pin it
+explicitly: `mise use -g github:rwjblue/agent-pr-alerts@0.1.0`. See
+[GitHub Releases](https://github.com/rwjblue/agent-pr-alerts/releases) for versions
+and downloads.
+
+If `mise exec -- agent-pr-alerts --version` works but `agent-pr-alerts --version`
+doesn't, [activate mise](https://mise.jdx.dev/dev-tools/shims.html) in the shell
+that launches your agent. The CLI needs to be on the agent's `PATH`.
+
+To watch a PR or issue, sign in with `gh auth login --hostname github.com`, or
+set `AGENT_PR_ALERTS_TOKEN` in your environment to a token with read access to
+the repository. If you're already signed in with `gh`, you can use that login.
 
 ## Pi
 
-For development, run from the checkout:
+After installing the CLI, install the [Pi package](https://www.npmjs.com/package/@rwjblue/pi-agent-pr-alerts):
 
 ```sh
-mise run build
-mise run release:pi
-AGENT_PR_ALERTS_BIN="$PWD/target/debug/agent-pr-alerts" pi -e "$PWD/dist/pi"
+pi install npm:@rwjblue/pi-agent-pr-alerts
 ```
 
-To install a released Pi package, extract `rwjblue-pi-agent-pr-alerts-<version>.tgz` from GitHub Releases into a stable directory and run `pi install /absolute/path/to/package` on the extracted `package/` directory. The package includes the portable skill. The CLI must already be on Pi's PATH, or set `AGENT_PR_ALERTS_BIN` to its absolute path; the extension never downloads or installs it.
+This includes the skill below; don't install it separately. If Pi can't find
+the CLI on `PATH`, set `AGENT_PR_ALERTS_BIN` to the binary's absolute path before
+launching Pi. Remove any previous local install of the extension to avoid
+loading it twice.
 
-In a saved interactive Pi chat (resume one, or send a message first):
+In a saved interactive Pi chat (resume one or send a message first), replace
+this example URL with your PR:
 
 ```text
 /agent-pr-alerts watch https://github.com/OWNER/REPO/pull/42
-/agent-pr-alerts list
 /agent-pr-alerts inbox
-/agent-pr-alerts unwatch OWNER/REPO#42
 ```
 
-The extension shows a native notice and an unread count, without starting a model turn. The next ordinary user turn can get an unread-count hint. The model can register a watch with `agent_pr_watch` and read notices with `agent_pr_inbox`; neither acknowledges deliveries. Use the inbox picker or `/agent-pr-alerts ack DELIVERY_ID` to mark them read.
+The first scan sets a baseline, so don't expect old reviews in the inbox. Once
+new updates arrive, use the inbox picker to read and acknowledge them, or ask
+Pi to summarize what's unread. Reopening the same saved chat reattaches to its
+inbox. A new chat or fork has a separate inbox, even in the same checkout.
 
-`/agent-pr-alerts auto on` opts this chat into watching PRs and issues it creates using direct, successful `gh pr create` or `gh issue create` Bash tool calls with unambiguous GitHub output. `auto off` disables it. Wrapped commands and MCP calls need explicit registration. Resuming or reloading a saved chat attaches to its inbox. A fork or a different chat in the same checkout gets a different inbox. Closed chats aren't launched by incoming updates.
+## Other coding agents
 
-Without Pi, copy [`skills/agent-pr-alerts/`](skills/agent-pr-alerts/) into your harness's skills directory, or use the CLI directly.
+Install the portable skill with the [skills CLI](https://skills.sh/docs/cli)
+(requires Node.js 22.20 or later):
 
-## Watches and inboxes
+```sh
+npx skills add rwjblue/agent-pr-alerts@v0.1.0 -g
+```
+
+The installer selects the only skill in the release. Follow its prompts if it
+asks which agents to install for, or add `-a codex` (or another
+[supported agent ID](https://github.com/vercel-labs/skills/blob/main/docs/agents.md#supported-agents))
+to select one explicitly. For a manual install, copy the
+[tagged skill directory](https://github.com/rwjblue/agent-pr-alerts/tree/v0.1.0/skills/agent-pr-alerts)
+into your agent's skills directory.
+
+Start a new chat or reload skills, then ask:
+
+> Use Agent PR Alerts to watch `https://github.com/OWNER/REPO/pull/42` for this chat.
+
+If your agent doesn't have a saved session ID, give it a unique inbox name to
+reuse in this chat. Later, ask “Check my Agent PR Alerts inbox and summarize new
+feedback.” Outside the Pi integration, updates queue locally but don't pop up in
+the chat on their own.
+
+## Try a watch from the terminal
+
+No coding agent needed. Replace the URL with an open PR you can read:
+
+```sh
+agent-pr-alerts watch add 'https://github.com/OWNER/REPO/pull/42' --consumer trial --ttl 30m
+agent-pr-alerts events inbox --consumer trial
+```
+
+Adding a watch starts the service. The first scan establishes a baseline; only
+new activity observed after that scan goes into the inbox. If nothing is showing
+up, run `agent-pr-alerts doctor` and check that the target has had a successful
+scan. To test delivery, wait for that scan, then post a new comment yourself on
+a PR or issue you control.
+
+## Watch and inbox reference
+
+By default, a watch ends after seven days or sooner when a PR merges or closes,
+or when an issue closes. Reading an update doesn't acknowledge it, and stopping
+a watch doesn't erase its inbox.
+
+<details>
+<summary>Manage watches and acknowledge alerts</summary>
 
 ```sh
 agent-pr-alerts watch add 'OWNER/REPO#42' --consumer trial --until expiry --events comments,ci
 agent-pr-alerts watch list --consumer trial --history --json
-agent-pr-alerts events inbox --consumer trial --json
 agent-pr-alerts events show DELIVERY_ID --consumer trial --json
 agent-pr-alerts events ack DELIVERY_ID --consumer trial
-agent-pr-alerts watch remove 'OWNER/REPO#42' --consumer trial  # or pass the watch ID
+agent-pr-alerts watch remove 'OWNER/REPO#42' --consumer trial
 ```
 
-- A watch runs for at most **seven days** (also the default). PR watches normally end on merge **or unmerged close**; issue watches end on close. Use `--until merged` on a PR to keep watching after an unmerged close, or `--until expiry` to ignore terminal states. Marking a PR ready for review delivers an update without stopping the watch. A request for changes does not stop the watch either. Re-adding an active watch does not extend it.
-- `events follow` prints pending and live deliveries as versioned JSON Lines, then exits when that consumer has no more watches. Until explicitly acknowledged, deliveries can replay with the same IDs; reading or displaying an alert isn't acknowledgment. Deliveries, including acknowledged history, are retained for seven days after observation and pruned while the service runs. Removing a watch does not discard its existing inbox.
-- `service stop` pauses polling without deleting state. `service start` or `watch add` resumes it; after an explicit stop you may need to reload Pi to reattach. `doctor` and `service status` do not start the service. A running service exits after its last watch and any bounded final review sweep, even with followers or unread events.
+- Use `--until merged` to keep watching a PR after an unmerged close, or
+  `--until expiry` to ignore terminal states. Seven days is also the maximum.
+  Requests for changes and marking a PR ready for review don't stop watches.
+  Re-adding an active watch doesn't extend its lifetime.
+- `events follow --consumer trial` streams pending and live deliveries as JSON
+  Lines and exits when the consumer has no more watches. Ctrl-C stops the
+  viewer, not the watch. Unacknowledged deliveries can replay with the same
+  IDs. Inbox history is retained for seven days after observation.
+- `service stop` pauses polling without deleting state. `service start` or
+  `watch add` resumes it; Pi may need a reload to reattach after a stop. `doctor`
+  and `service status` don't start the service. The service exits after its last
+  watch and any final review sweep, even with unread deliveries or followers.
+- In Pi, use `/agent-pr-alerts list`, `/agent-pr-alerts unwatch OWNER/REPO#42`,
+  and `/agent-pr-alerts ack DELIVERY_ID`. `/agent-pr-alerts auto on` opts the
+  current chat into watching PRs and issues it creates via direct, successful
+  `gh pr create` or `gh issue create` Bash calls with unambiguous GitHub output.
+  Wrapped commands and MCP tools still need explicit watches. Use
+  `/agent-pr-alerts auto off` to disable this.
 
-## Authentication, privacy, and coverage
+</details>
 
-Credential precedence: `AGENT_PR_ALERTS_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth token --hostname github.com`. Use read-only access to **Issues**, **Pull requests**, **Checks**, and **Commit statuses** for the repositories you watch where supported. The service keeps the credential in memory, does not store it, and binds the state directory to one GitHub account. Restart the service after changing credentials. Use separate state directories for separate accounts.
+<details>
+<summary>Authentication, privacy, and polling coverage</summary>
 
-State lives under `$XDG_STATE_HOME/agent-pr-alerts` or `~/.local/state/agent-pr-alerts` by default. `AGENT_PR_ALERTS_STATE_DIR` overrides it. Keep it private; it holds a SQLite registry and inbox with repository names and event metadata. GitHub comment and review bodies are fetched on demand by `events show`; deleted or inaccessible bodies may be unavailable. Treat GitHub text as untrusted data. Named inboxes keep adapters scoped; they are not an authorization boundary between processes running as the same OS user.
+- Credential precedence: `AGENT_PR_ALERTS_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`,
+  then `gh auth token --hostname github.com`. Use read-only permissions for
+  **Issues**, **Pull requests**, **Checks**, and **Commit statuses** where
+  supported. The service keeps credentials in memory only; restart it after
+  changing them. Use a separate state directory for each GitHub account.
+- The state directory (`$XDG_STATE_HOME/agent-pr-alerts` or
+  `~/.local/state/agent-pr-alerts` by default, overridden by
+  `AGENT_PR_ALERTS_STATE_DIR`) holds the local SQLite registry and event
+  metadata. Keep it private. `events show` fetches comment and review bodies on
+  demand; inaccessible or deleted bodies may not be available. Treat GitHub text
+  as untrusted. Named inboxes aren't an authorization boundary between local
+  processes running as the same OS user.
+- Alerts are polled, not instant or exhaustive. The service accepts up to 100
+  targets and normally aims for about one minute per target. Cadence varies
+  with activity, rate limits, and response size. Older inline replies and some
+  missed reviews have a separate ten-minute reconciliation pass. CI alerts
+  cover observed failures and recoveries on the current PR head, not every
+  transient run, merge-queue checks, or mergeability. Comment edits, deletions,
+  and activity that disappears between scans aren't tracked. Use `doctor --json`
+  to inspect target coverage, delays, and API usage.
 
-`doctor --json` reports coverage by target, delays and API budget use. The service accepts up to 100 distinct targets. Normal polling aims for about one minute per target, with faster polling for recent activity and slower polling for quiet ones. Older-thread inline replies and reviews missed by the timeline have a separate ten-minute reconciliation path. Rate limits and inaccessible or very large responses can delay delivery. CI reports observed failures and recoveries on the **current PR head**, not every transient attempt, merge-queue checks, or whether a PR is mergeable. Comment edits/deletions and activity that disappears between scans are not tracked.
+</details>
 
-## Development
+## Contributing
 
-`mise tasks validate`, `mise run check`, and `mise run test` run the static checks, Rust tests, and local GitHub/Pi fixtures. The fixtures don't call GitHub and test batching at 30 and 100 targets, replay, rate and partial-response handling, and session isolation. `mise run release:stage` builds and smoke-tests a native archive. Tagged releases build both platforms, attest the exact archives and attach `SHA256SUMS`, then verify installation in disposable mise profiles. No package is published to crates.io or npm.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local development and testing.
