@@ -5,6 +5,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-07
+
 ### Added
 
 - Check what changed before upgrading in the GitHub release notes or in
@@ -31,5 +33,6 @@ Versions follow [Semantic Versioning](https://semver.org/).
   to summarize new feedback when you're ready.
   ([#1](https://github.com/rwjblue/agent-pr-alerts/pull/1))
 
-[unreleased]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.0...HEAD
+[unreleased]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/rwjblue/agent-pr-alerts/tree/v0.1.0
