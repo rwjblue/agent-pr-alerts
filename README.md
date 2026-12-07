@@ -1,16 +1,16 @@
 # Agent PR Alerts
 
 **Bring PR feedback back to the coding chat that knows the change.** Ask your
-agent to watch a GitHub pull request, issue, or commit, then move on. New reviews,
-comments, CI failures, and state changes go into an inbox for that chat. When
-you come back, ask “What did the reviewer ask me to change?” without refreshing
-GitHub or explaining the change again.
+agent to watch a GitHub pull request, issue, or commit. For example: “Open a
+PR, watch CI, and fix any failures.” When new feedback arrives, an active
+integration wakes the same open chat so the agent can continue what you asked
+it to do, using its normal tools and permissions.
 
 **No agent loop to keep running.** A local service polls GitHub and shares each
-poll across chats watching the same target. Polling uses no model tokens. In Pi,
-you get a notice and unread count without starting a model turn; if the chat
-is closed, the updates wait in its inbox. No webhook, hosted service, or GitHub
-write access is required.
+poll across chats watching the same target. Polling uses no model tokens; a
+fresh alert can start a model turn. If the chat is closed, the update waits in
+its inbox. The poller itself needs no webhook, hosted service, or GitHub write
+access.
 
 ## Install the CLI
 
@@ -56,10 +56,11 @@ this example URL with your PR:
 /agent-pr-alerts inbox
 ```
 
-The first scan sets a baseline, so don't expect old reviews in the inbox. Once
-new updates arrive, use the inbox picker to read and acknowledge them, or ask
-Pi to summarize what's unread. Reopening the same saved chat reattaches to its
-inbox. A new chat or fork has a separate inbox, even in the same checkout.
+With the extension installed and a CLI that supports `events snapshot`,
+fresh alerts wake the same idle chat. There's no separate wake switch. Pi
+can continue a task such as fixing failing CI if you already asked it to.
+The first scan sets a baseline and reopening a chat doesn't start a turn for
+backlog. A new chat or fork has a separate inbox.
 
 To watch an already-merged PR's landing commit from Pi, use
 `/agent-pr-alerts watch https://github.com/OWNER/REPO/pull/42 --merge-commit`.
@@ -108,8 +109,7 @@ Start a new chat or reload skills, then ask:
 
 If your agent doesn't have a saved session ID, give it a unique inbox name to
 reuse in this chat. Later, ask “Check my Agent PR Alerts inbox and summarize new
-feedback.” Outside the Pi integration, updates queue locally but don't pop up in
-the chat on their own.
+feedback.” Without a native adapter, updates queue locally but don't pop up on their own.
 
 ## Try a watch from the terminal
 

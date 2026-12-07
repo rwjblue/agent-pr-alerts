@@ -7,6 +7,10 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Wake a saved Pi chat for fresh PR and CI updates, without replaying old alerts
+  or changing the tools available for the operator's task.
+  ([#11](https://github.com/rwjblue/agent-pr-alerts/pull/11))
+
 - Watch CI failures and recoveries on an exact GitHub commit, even without a
   PR. Use a commit URL or `OWNER/REPO@FULL_SHA`, or add an already-merged PR
   with `--merge-commit` to watch its landing commit. For Pi alerts, update

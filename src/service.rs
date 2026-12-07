@@ -110,6 +110,37 @@ fn check_private_dir(path: &Path) -> Result<()> {
     );
     Ok(())
 }
+/// Read committed inbox state without connecting to (or starting) the daemon.
+/// A matching SQLite schema works even if an older poller is still running.
+pub fn inbox_snapshot(paths: &Paths, to: &str, after: Option<i64>) -> Result<InboxSnapshot> {
+    consumer(to)?;
+    let empty = || InboxSnapshot {
+        cursor: after.unwrap_or_default(),
+        paused: paths.stopped(),
+        ..Default::default()
+    };
+    let db_path = paths.state.join("watch.sqlite3");
+    let md = match fs::symlink_metadata(&db_path) {
+        Ok(md) => md,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(empty()),
+        Err(err) => return Err(err).context("inspect watch database"),
+    };
+    check_private_dir(&paths.state)?;
+    ensure!(
+        md.is_file() && md.uid() == uid(),
+        "watch database must be an owned regular file"
+    );
+    // SQLite's NOFOLLOW rejects symlinked parent components too (e.g. /tmp on macOS).
+    // Resolve the checked state directory, but never the database file itself.
+    let canonical_db = paths.state.canonicalize()?.join("watch.sqlite3");
+    let Some(db) = Store::open_snapshot(&canonical_db)? else {
+        return Ok(empty());
+    };
+    let mut snapshot = db.snapshot(to, now(), after)?;
+    snapshot.paused = paths.stopped();
+    Ok(snapshot)
+}
+
 fn lock_file(path: &Path) -> Result<File> {
     Ok(OpenOptions::new()
         .read(true)
