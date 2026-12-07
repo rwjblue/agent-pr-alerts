@@ -337,6 +337,10 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                         events.iter().all(|&group| group == Group::Ci),
                         "commit watches only support --events ci"
                     );
+                    ensure!(
+                        !consumer.starts_with("pi:") || matches!(events.as_slice(), [Group::Ci]),
+                        "This Pi extension cannot display commit alerts. Update the Pi package first (manual registration for a compatible Pi inbox requires --events ci)."
+                    );
                     Request::AddCommit {
                         target,
                         consumer,

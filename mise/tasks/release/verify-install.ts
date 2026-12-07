@@ -21,14 +21,17 @@ const env = {
   MISE_CACHE_DIR: join(scratch, "cache"),
   MISE_STATE_DIR: join(scratch, "state"),
   MISE_GLOBAL_CONFIG_FILE: join(scratch, "config", "config.toml"),
+  MISE_MINIMUM_RELEASE_AGE: "0s",
   AGENT_PR_ALERTS_STATE_DIR: join(scratch, "alerts"),
 };
 try {
   const invoke = (...args: string[]) => execFileSync("mise", args, { cwd: scratch, env, encoding: "utf8" });
-  invoke("use", "-g", `${tool}@${tag.slice(1)}`);
-  const version = invoke("exec", "--", "agent-pr-alerts", "--version").trim();
-  if (version !== `agent-pr-alerts ${tag.slice(1)}`) throw new Error(`Unexpected binary: ${version}`);
-  console.log(version);
+  for (const request of [tag.slice(1), "latest"]) {
+    invoke("use", "-g", `${tool}@${request}`);
+    const version = invoke("exec", "--", "agent-pr-alerts", "--version").trim();
+    if (version !== `agent-pr-alerts ${tag.slice(1)}`) throw new Error(`Unexpected binary for ${request}: ${version}`);
+    console.log(`${request}: ${version}`);
+  }
   verifySkill((...args) => invoke("exec", "--", "agent-pr-alerts", ...args), join(scratch, "skills"));
   console.log(invoke("exec", "--", "agent-pr-alerts", "doctor"));
 } finally {

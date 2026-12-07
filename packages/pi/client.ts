@@ -24,10 +24,17 @@ export function clean(value: string, limit = 240): string {
   return value.replace(/[\p{Cc}\p{Cf}]/gu, " ").slice(0, limit);
 }
 
-export async function cli<T>(args: string[], consumer: string, signal?: AbortSignal): Promise<T> {
-  const separator = args.indexOf("--");
-  const argv = separator === -1 ? [...args, "--consumer", consumer]
-    : [...args.slice(0, separator), "--consumer", consumer, ...args.slice(separator)];
+export const minimumCommitWatchCli = "0.1.3";
+
+// Probe the capability rather than rejecting a development build with an older version string.
+export async function requireCommitWatchCli(signal?: AbortSignal) {
+  const help = await run(["watch", "add", "--help"], signal);
+  if (!/^\s*--merge-commit\b/m.test(help)) {
+    throw new Error(`Commit watches need agent-pr-alerts ${minimumCommitWatchCli} or later. Update the CLI and try again.`);
+  }
+}
+
+function run(argv: string[], signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(cliBinary(), argv, { cwd: "/", encoding: "utf8", timeout: 70_000, maxBuffer: 2 * 1024 * 1024, signal }, (error, stdout, stderr) => {
       if (error) {
@@ -36,10 +43,18 @@ export async function cli<T>(args: string[], consumer: string, signal?: AbortSig
           : clean(stderr.trim() || error.message)));
         return;
       }
-      try { resolve(JSON.parse(stdout) as T); }
-      catch { reject(new Error("agent-pr-alerts did not return JSON")); }
+      resolve(stdout);
     });
   });
+}
+
+export async function cli<T>(args: string[], consumer: string, signal?: AbortSignal): Promise<T> {
+  const separator = args.indexOf("--");
+  const argv = separator === -1 ? [...args, "--consumer", consumer]
+    : [...args.slice(0, separator), "--consumer", consumer, ...args.slice(separator)];
+  const stdout = await run(argv, signal);
+  try { return JSON.parse(stdout) as T; }
+  catch { throw new Error("agent-pr-alerts did not return JSON"); }
 }
 
 export function parseDelivery(value: unknown, consumer: string): Delivery | undefined {

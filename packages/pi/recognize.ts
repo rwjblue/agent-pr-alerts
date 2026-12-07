@@ -1,6 +1,13 @@
 const numberedUrl = /^https:\/\/github\.com\/[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+\/(pull|issues)\/[1-9][0-9]*$/;
 const commitUrl = /^https:\/\/github\.com\/[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+\/commit\/[a-fA-F0-9]{40}$/;
 
+export function isCommitTarget(text: string): boolean {
+  if (!text.startsWith("https://")) return /^[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+@[a-fA-F0-9]{40}$/.test(text);
+  const url = URL.parse(text);
+  return !!url && !url.username && !url.password &&
+    commitUrl.test(url.origin + "/" + url.pathname.replace(/^\/+|\/+$/g, ""));
+}
+
 export function isTargetUrl(text: string): boolean {
   return numberedUrl.test(text) || commitUrl.test(text);
 }

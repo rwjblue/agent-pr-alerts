@@ -1,0 +1,42 @@
+# Pi package changelog
+
+Versions refer to GitHub bundles. When a bundle is selected for npm, the same
+tarball is published there. Some bundle versions never appear on npm.
+
+## [Unreleased]
+
+### Added
+
+- Wake a saved chat for fresh GitHub feedback without replaying old alerts.
+  Update the CLI as well to enable wake.
+  ([#11](https://github.com/rwjblue/agent-pr-alerts/pull/11))
+- Watch CI on exact commits and the landing commits of merged PRs from a saved
+  Pi chat. Update the CLI as well as Pi to use commit watches.
+  ([#19](https://github.com/rwjblue/agent-pr-alerts/pull/19))
+
+## [0.1.2] - 2026-12-07
+
+### Added
+
+- Read what changed before upgrading in the packaged changelog.
+  ([#3](https://github.com/rwjblue/agent-pr-alerts/pull/3))
+- Get new npm releases with `pi update --extensions`.
+  ([#6](https://github.com/rwjblue/agent-pr-alerts/pull/6))
+
+### Fixed
+
+- Install or update the Pi extension from npm again after the GitHub-only
+  0.1.1 bundle.
+  ([#8](https://github.com/rwjblue/agent-pr-alerts/pull/8))
+
+## [0.1.0] - 2026-12-06
+
+### Added
+
+- Get PR and issue notices in the Pi chat that registered the watch, without
+  starting a model turn. Updates wait in the inbox while the chat is closed.
+  ([#1](https://github.com/rwjblue/agent-pr-alerts/pull/1))
+
+[unreleased]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.0...v0.1.2
+[0.1.0]: https://github.com/rwjblue/agent-pr-alerts/tree/v0.1.0

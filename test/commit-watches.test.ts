@@ -31,6 +31,9 @@ test("exact commit watches share polls within a repository, not across repositor
   for (const args of [["--until", "terminal"], ["--until", "merged"], ["--events", "ci,comments"]]) {
     await assert.rejects(f.cli("watch", "add", selector, ...args), /commit watches only support/);
   }
+  for (const args of [[selector], [prUrl, "--merge-commit"]]) {
+    await assert.rejects(f.cli("watch", "add", ...args, "--consumer", "pi:legacy"), /Update the Pi package/);
+  }
   await assert.rejects(f.cli("watch", "add", sha), /owner\/repo@SHA/);
   await assert.rejects(f.cli("watch", "add", "acme/demo@main"), /full 40-character commit SHA/);
   assert.equal(f.requestLog.length, 0);

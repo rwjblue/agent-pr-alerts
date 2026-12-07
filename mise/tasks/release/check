@@ -3,4 +3,5 @@
 
 set -euo pipefail
 node scripts/changelog.ts check CHANGELOG.md
-node --test scripts/changelog.test.ts
+node scripts/release.ts check
+node --test scripts/*.test.ts

@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import type { TestContext } from "node:test";
 
 const exec = promisify(execFile);
-export const cliPath = resolve(process.env.CARGO_TARGET_DIR ?? "target", "debug", "agent-pr-alerts");
+export const cliPath = process.env.AGENT_PR_ALERTS_TEST_BIN ?? resolve(process.env.CARGO_TARGET_DIR ?? "target", "debug", "agent-pr-alerts");
 export const epoch = 1_800_000_000;
 export const iso = (at: number) => new Date(at * 1_000).toISOString();
 type Node = Record<string, unknown>;
