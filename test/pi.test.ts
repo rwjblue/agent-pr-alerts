@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -10,10 +10,17 @@ import { check, comment, epoch, eventually, fixture } from "./github-fixture.ts"
 
 const prUrl = "https://github.com/acme/demo/pull/1";
 const issueUrl = "https://github.com/acme/demo/issues/2";
+const sha = "abcd".repeat(10);
+const commitUrl = `https://github.com/acme/demo/commit/${sha}`;
 
 test("recognizes only an unambiguous direct successful create candidate", () => {
   assert.equal(createdTarget("gh pr create --title 'docs; examples' --body 'math $x'", `Creating pull request\n${prUrl}\n`), prUrl);
   assert.equal(createdTarget("gh issue create --title 'Title'", issueUrl), issueUrl);
+  assert.equal(createdTarget("gh pr create", commitUrl), undefined);
+  assert.equal(createdTarget("gh pr create", `${prUrl}\n${commitUrl}`), prUrl);
+  const commit = { version: 1, target_url: commitUrl, id: 1, consumer: "pi:a", kind: "check_failed" };
+  assert.equal(parseDelivery(commit, "pi:a")?.target_url, commitUrl);
+  assert.equal(parseDelivery({ ...commit, target_url: commitUrl.slice(0, -1) }, "pi:a"), undefined);
   for (const command of ["echo gh pr create", "gh pr view", "gh pr create || true", "gh pr create | tee out", "(gh pr create)",
     "GH_HOST=github.com gh pr create", "cd /tmp && gh pr create", "gh pr create\ntrue", "gh pr create --title \"$(other)\"", "gh pr create --title 'unclosed"]) {
     assert.equal(createdTarget(command, prUrl), undefined, command);
@@ -32,33 +39,44 @@ function harness(dir: string, id: string, entries: unknown[] = []) {
   const commands = new Map<string, { handler: (input: string, ctx: unknown) => Promise<void> }>();
   const tools = new Map<string, { execute: (...args: any[]) => Promise<{ content: Array<{ text: string }> }> }>();
   const notices: string[] = [];
+  const pickers: { title: string; items: string[] }[] = [];
+  const confirmations: string[] = [];
   const stats = new Map<string, string | undefined>();
   const ctx = { mode: "tui", cwd: "/acme/shared", sessionManager: {
     getSessionId: () => id, getSessionFile: () => file, getEntries: () => entries,
   }, ui: {
     setStatus: (key: string, value: string | undefined) => { stats.set(key, value); },
     notify: (notice: string) => { notices.push(notice); },
+    select: async (title: string, items: string[]) => {
+      pickers.push({ title, items });
+      return title === "Agent PR Alerts inbox" ? items[0] : undefined;
+    },
+    confirm: async (_title: string, details: string) => { confirmations.push(details); return true; },
   } };
   extension({ on: (key: string, callback: (...args: any[]) => unknown) => callbacks.set(key, callback),
     registerCommand: (key: string, command: unknown) => commands.set(key, command as never),
     registerTool: (tool: { name: string }) => tools.set(tool.name, tool as never),
     appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
   } as unknown as ExtensionAPI);
-  return { entries, notices, stats, save: () => { if (!existsSync(file)) writeFileSync(file, ""); },
+  return { entries, notices, stats, pickers, confirmations, save: () => { if (!existsSync(file)) writeFileSync(file, ""); },
     emit: (name: string, value = {}) => callbacks.get(name)!(value, ctx),
     command: (input: string) => commands.get("agent-pr-alerts")!.handler(input, ctx),
     tool: (name: string, args: unknown) => tools.get(name)!.execute("call", args, undefined, undefined, ctx),
   };
 }
 
-test("Pi scopes to the saved chat; opts in to create, resumes backlog, and does not inherit a fork", { timeout: 35_000 }, async t => {
-  const f = await fixture(t);
+function useFixtureEnv(t: TestContext, f: Awaited<ReturnType<typeof fixture>>) {
   const vars = ["AGENT_PR_ALERTS_BIN", "AGENT_PR_ALERTS_STATE_DIR", "AGENT_PR_ALERTS_TEST_API", "AGENT_PR_ALERTS_TEST_CLOCK", "NO_PROXY"];
   for (const name of vars) {
     const prior = process.env[name];
     process.env[name] = f.env[name as keyof typeof f.env];
     t.after(() => { if (prior === undefined) delete process.env[name]; else process.env[name] = prior; });
   }
+}
+
+test("Pi scopes to the saved chat; opts in to create, resumes backlog, and does not inherit a fork", { timeout: 35_000 }, async t => {
+  const f = await fixture(t);
+  useFixtureEnv(t, f);
   const a = harness(f.dir, "a");
   const b = harness(f.dir, "b");
   t.after(() => { a.emit("session_shutdown"); b.emit("session_shutdown"); });
@@ -113,4 +131,37 @@ test("Pi scopes to the saved chat; opts in to create, resumes backlog, and does 
   await eventually(() => resume.notices, notices => notices.some(n => n.includes("new comment")));
   assert.equal(fork.stats.get("agent-pr-alerts"), undefined);
   assert.equal(b.stats.get("agent-pr-alerts"), undefined);
+});
+
+test("Pi registers a commit or landing SHA, shows commit alerts, and doesn't infer a watch from merge or push", { timeout: 35_000 }, async t => {
+  const f = await fixture(t);
+  useFixtureEnv(t, f);
+  const commit = f.commit(sha);
+  Object.assign(f.target(1), { state: "MERGED", mergeSha: sha });
+  const chat = harness(f.dir, "commit");
+  chat.save();
+  chat.emit("session_start");
+  t.after(() => { chat.emit("session_shutdown"); });
+  await chat.command("auto on");
+  for (const command of ["gh pr merge 1 --squash", "git push origin main"]) {
+    chat.emit("tool_result", { toolName: "bash", isError: false, input: { command },
+      content: [{ type: "text", text: commitUrl }] });
+  }
+  assert.deepEqual(await f.json<unknown[]>("watch", "list", "--consumer", "pi:commit"), []);
+  await chat.command(`watch ${prUrl} --merge-commit`);
+  assert(chat.notices.some(n => n.includes(commitUrl)));
+  const tool = await chat.tool("agent_pr_watch", { target: prUrl, merge_commit: true });
+  assert.equal(JSON.parse(tool.content[0].text).target.sha, sha);
+  await chat.command(`watch acme/demo@${sha}`);
+  const ready = await eventually(f.status, s => s.active_watches === 1 && s.coverage[0]?.last_ok_at === epoch);
+  await chat.command("list");
+  assert.match(chat.pickers.at(-1)!.items[0], /\/commit\/[a-f0-9]{40}.*watching CI/);
+  const at = ready.coverage[0].next_poll_at;
+  commit.checks = [check(1, "FAILURE", at - 1)];
+  await f.time(at);
+  await eventually(() => chat.notices, rows => rows.some(n => n.includes("acme/demo@abcdabcdabcd: check failed")));
+  await chat.command("inbox");
+  assert.match(chat.confirmations[0], /check failed/);
+  assert.deepEqual(await f.inbox("pi:commit"), []);
+  assert.equal(chat.stats.get("agent-pr-alerts"), undefined);
 });

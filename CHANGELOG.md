@@ -5,6 +5,14 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Watch CI failures and recoveries on an exact GitHub commit, even without a
+  PR. Use a commit URL or `OWNER/REPO@FULL_SHA`, or add an already-merged PR
+  with `--merge-commit` to watch its landing commit. For Pi alerts, update
+  both the CLI and the extension.
+  ([#19](https://github.com/rwjblue/agent-pr-alerts/pull/19))
+
 ## [0.1.2] - 2026-12-07
 
 ### Fixed

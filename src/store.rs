@@ -61,6 +61,7 @@ const WATCH: &str = "SELECT w.id,t.target,w.consumer,w.registered,w.expires,w.un
 
 fn watch(row: &Row<'_>) -> rusqlite::Result<Watch> {
     let poll: PollState = json(row, 10)?;
+    let failing_checks = poll.failing_checks().map(str::to_owned).collect();
     Ok(Watch {
         id: row.get(0)?,
         target: json(row, 1)?,
@@ -74,12 +75,7 @@ fn watch(row: &Row<'_>) -> rusqlite::Result<Watch> {
         final_incomplete: row.get(9)?,
         state: poll.state,
         head_sha: poll.head,
-        failing_checks: poll
-            .checks
-            .into_values()
-            .filter(|c| c.outcome == Outcome::Failed)
-            .map(|c| c.name)
-            .collect(),
+        failing_checks,
         last_ok_at: poll.last_ok,
         next_poll_at: poll.next_poll,
         last_error: poll
@@ -189,8 +185,12 @@ impl Store {
             "watch duration must be between 1s and 7d"
         );
         ensure!(
-            until != Until::Merged || target.kind == Resource::Pull,
+            until != Until::Merged || target.is_pull(),
             "--until merged is only valid for pull requests"
+        );
+        ensure!(
+            target.commit_sha().is_none() || (until == Until::Expiry && groups == [Group::Ci]),
+            "commit watches are CI-only and end at expiry or removal"
         );
         self.expire(at)?;
         let tx = self.0.transaction()?;
@@ -260,7 +260,15 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut ids = matches
                 .into_iter()
-                .filter(|(_, t)| selector.kind != Some(Resource::Pull) || t.kind == Resource::Pull)
+                .filter(|(_, t)| {
+                    !matches!(
+                        selector.selection,
+                        Selection::Numbered {
+                            kind: Some(Resource::Pull),
+                            ..
+                        }
+                    ) || t.is_pull()
+                })
                 .map(|(id, _)| id);
             let id = ids.next();
             ensure!(
@@ -442,7 +450,7 @@ impl Store {
                 } else {
                     "closed"
                 };
-                let needs_detail = job.target.kind == Resource::Pull
+                let needs_detail = job.target.is_pull()
                     || job.poll.timeline.is_some()
                     || job.poll.base_error.is_some();
                 if needs_detail && ts >= start && !finish_sweep {
@@ -485,8 +493,7 @@ mod tests {
             id: "I_a".into(),
             owner: "alice".into(),
             repo: "demo".into(),
-            number: 5,
-            kind: Resource::Issue,
+            kind: TargetKind::Issue { number: 5 },
         }
     }
 
@@ -548,8 +555,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.active(Some("pi:a"), 1031).unwrap(), 0);
+        // Reopen a pre-commit-watch target row with the existing v1 watches and ACK.
+        let legacy = r#"{"id":"I_a","owner":"alice","repo":"demo","number":5,"kind":"issue"}"#;
+        store
+            .0
+            .execute(
+                "UPDATE targets SET target=?1 WHERE id=?2",
+                params![legacy, t.id],
+            )
+            .unwrap();
         drop(store);
         let store = Store::open(&path).unwrap();
+        assert_eq!(store.list("pi:a", true).unwrap()[0].id, first.id);
+        assert!(
+            store
+                .inbox("pi:a", 0, 100, true)
+                .unwrap()
+                .iter()
+                .any(|row| row.id == a[0].id && row.acked)
+        );
         assert_eq!(store.inbox("pi:b", 0, 100, false).unwrap().len(), 2);
         assert_eq!(
             store.inbox("pi:a", 0, 100, false).unwrap()[0].kind,

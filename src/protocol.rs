@@ -25,6 +25,14 @@ pub enum Request {
         until: Until,
         groups: Vec<Group>,
     },
+    // A separate operation is intentional: old daemons must not interpret
+    // a request for a landing commit as a request to watch the PR itself.
+    AddCommit {
+        target: String,
+        consumer: String,
+        ttl: i64,
+        merge_commit: bool,
+    },
     List {
         consumer: String,
         history: bool,
@@ -61,7 +69,7 @@ pub enum Request {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Frame {
     Ok { value: Value },
-    Event { delivery: Delivery },
+    Event { delivery: Box<Delivery> },
     End,
     Error { message: String },
 }

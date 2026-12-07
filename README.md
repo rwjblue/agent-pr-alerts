@@ -1,7 +1,7 @@
 # Agent PR Alerts
 
 **Bring PR feedback back to the coding chat that knows the change.** Ask your
-agent to watch a GitHub pull request or issue, then move on. New reviews,
+agent to watch a GitHub pull request, issue, or commit, then move on. New reviews,
 comments, CI failures, and state changes go into an inbox for that chat. When
 you come back, ask “What did the reviewer ask me to change?” without refreshing
 GitHub or explaining the change again.
@@ -31,7 +31,7 @@ If `mise exec -- agent-pr-alerts --version` works but `agent-pr-alerts --version
 doesn't, [activate mise](https://mise.jdx.dev/dev-tools/shims.html) in the shell
 that launches your agent. The CLI needs to be on the agent's `PATH`.
 
-To watch a PR or issue, sign in with `gh auth login --hostname github.com`, or
+To watch a GitHub target, sign in with `gh auth login --hostname github.com`, or
 set `AGENT_PR_ALERTS_TOKEN` in your environment to a token with read access to
 the repository. If you're already signed in with `gh`, you can use that login.
 
@@ -61,6 +61,10 @@ new updates arrive, use the inbox picker to read and acknowledge them, or ask
 Pi to summarize what's unread. Reopening the same saved chat reattaches to its
 inbox. A new chat or fork has a separate inbox, even in the same checkout.
 
+To watch an already-merged PR's landing commit from Pi, use
+`/agent-pr-alerts watch https://github.com/OWNER/REPO/pull/42 --merge-commit`.
+A commit URL or `OWNER/REPO@FULL_SHA` also works without that flag.
+
 ## Other coding agents
 
 Install the portable skill from the binary. No Node.js, GitHub credentials,
@@ -87,6 +91,10 @@ installed the full skill, move it aside or remove it using its original
 installer first.
 To uninstall a native install, remove the `SKILL.md` at the printed path and
 its empty `agent-pr-alerts` directory. This leaves your watches and inbox intact.
+If an older standalone stub is already installed, the upgraded CLI still
+serves the new guide. To make the skill discoverable for commit-only requests,
+remove the old standalone stub and its empty directory, then reinstall it.
+For package-managed installs, update the package instead.
 
 The skill reads its guide from `agent-pr-alerts skill show`, so upgrading the
 binary updates the guide without reinstalling the skill. If your binary is
@@ -118,10 +126,38 @@ up, run `agent-pr-alerts doctor` and check that the target has had a successful
 scan. To test delivery, wait for that scan, then post a new comment yourself on
 a PR or issue you control.
 
+## Watch CI on a commit
+
+Watch a commit even if it has no PR, or resolve an already-merged PR to the
+commit GitHub recorded on its base branch:
+
+```sh
+agent-pr-alerts watch add "OWNER/REPO@$SHA" --consumer trial --ttl 2h
+agent-pr-alerts watch add 'https://github.com/OWNER/REPO/pull/42' --merge-commit --consumer trial --ttl 2h
+```
+
+Use the full 40-character SHA or its GitHub commit URL. For squash merges,
+`--merge-commit` watches the squashed SHA; for rebase merges, it watches only
+the recorded landing tip. It won't watch an unmerged PR or automatically switch
+from the PR to its landing commit. List watches with `watch list`; stop a commit
+watch by URL, `OWNER/REPO@FULL_SHA`, or watch ID. A PR selector still identifies
+the PR watch, not its landing commit.
+
+Commit watches report new failures and recoveries from Checks and commit
+statuses attached to that exact SHA. They don't track a moving branch, report
+an all-clear, or stop on the first green scan. Old failures show up in watch
+status, not as unread alerts. Commit watches end at expiry (default seven days)
+or removal. Use `--ttl` to shorten one; the only supported event filter is CI.
+
+When upgrading, update the CLI and Pi extension together for commit alerts.
+If an older daemon is still running, run `agent-pr-alerts service stop` and
+retry with the newer CLI. Don't downgrade a state directory that contains
+commit watches; use a separate state directory for the older version.
+
 ## Watch and inbox reference
 
-By default, a watch ends after seven days or sooner when a PR merges or closes,
-or when an issue closes. Reading an update doesn't acknowledge it, and stopping
+By default, a watch ends after seven days, or sooner when its PR merges or
+closes or its issue closes. Reading an update doesn't acknowledge it, and stopping
 a watch doesn't erase its inbox.
 
 <details>
@@ -175,8 +211,9 @@ agent-pr-alerts watch remove 'OWNER/REPO#42' --consumer trial
   targets and normally aims for about one minute per target. Cadence varies
   with activity, rate limits, and response size. Older inline replies and some
   missed reviews have a separate ten-minute reconciliation pass. CI alerts
-  cover observed failures and recoveries on the current PR head, not every
-  transient run, merge-queue checks, or mergeability. Comment edits, deletions,
+  cover observed failures and recoveries on the current PR head or the exact
+  watched commit. They do not track every transient run, predict mergeability,
+  or follow merge-queue checks. Comment edits, deletions,
   and activity that disappears between scans aren't tracked. Use `doctor --json`
   to inspect target coverage, delays, and API usage.
 

@@ -16,7 +16,9 @@ type Node = Record<string, unknown>;
 type Target = {
   number: number; kind: "PullRequest" | "Issue"; id: string; state: string; head: string;
   timeline: Node[]; checks: Node[]; reviews: Node[]; inline: Node[]; closedAt?: string; mergedAt?: string;
+  mergeSha?: string; testMergeSha?: string; baseTip?: string; headRepo?: string;
 };
+type Commit = { sha: string; checks: Node[] | null };
 
 export async function eventually<T>(check: () => Promise<T> | T, ok: (data: T) => boolean, timeout = 9_000) {
   const end = Date.now() + timeout;
@@ -34,7 +36,7 @@ function connection<T>(nodes: T[], start: number, length: number) {
   return { nodes: nodes.slice(start, end), totalCount: nodes.length,
     pageInfo: { hasNextPage: end < nodes.length, endCursor: String(end) } };
 }
-function contexts(target: Target, after = 0, size = 25) {
+function contexts(target: { checks: Node[] }, after = 0, size = 25) {
   const counts = (type: string, which: string) => Object.entries(target.checks.reduce<Record<string, number>>((result, node) => {
     if (node.__typename === type) {
       const value = String(node[which]);
@@ -65,7 +67,7 @@ interface Status {
   targets: number;
   explicitly_stopped?: boolean;
   rate: { graphql: { requests_since_start: number; spent_last_hour: number }; rest: { requests_since_start: number; spent_last_hour: number }; paused_until: number | null } | null;
-  coverage: Array<{ target: string; last_ok_at: number | null; next_poll_at: number; ci_paging: boolean; ci_error: string | null; base_error: string | null; hydrate_error: string | null }>;
+  coverage: Array<{ target: string; last_ok_at: number | null; next_poll_at: number; ci_paging: boolean; ci_error: string | null; base_error: string | null; hydrate_error: string | null; failing_checks?: string[] }>;
 }
 export interface Delivery {
   id: number; event_id: number; watch_id: number; consumer: string; kind: string; target_url: string;
@@ -76,6 +78,8 @@ export async function fixture(t: TestContext) {
   const dir = await mkdtemp("/tmp/apa-fixture-");
   const clock = join(dir, "clock");
   const targets = new Map<number, Target>();
+  const repositories = new Map<string, Map<string, Commit>>();
+  const badCommitPage = new Set<string>();
   const requestLog: Array<{ query: string; at: number; ids: string[] }> = [];
   const hidden = new Set<string>();
   const badTimeline = new Set<string>();
@@ -128,6 +132,13 @@ export async function fixture(t: TestContext) {
     return targets.get(number)!;
   }
 
+  function commit(sha: string, repo = "acme/demo"): Commit {
+    if (!repositories.has(repo)) repositories.set(repo, new Map());
+    const objects = repositories.get(repo)!;
+    if (!objects.has(sha)) objects.set(sha, { sha, checks: null });
+    return objects.get(sha)!;
+  }
+
   async function handle(request: IncomingMessage, response: ServerResponse) {
     assert.equal(request.headers.authorization, "Bearer fixture-token");
     const send = (value: object, status = 200, headers: Record<string, string> = {}) => {
@@ -156,7 +167,7 @@ export async function fixture(t: TestContext) {
     const { query, variables: v } = JSON.parse(Buffer.concat(chunks).toString()) as { query: string; variables: Record<string, unknown> };
     const name = /\bquery\s+(\w+)/.exec(query)?.[1];
     assert(name, query);
-    const ids = (v.ids ?? Object.keys(v).filter(key => /^i\d+$/.test(key)).map(key => v[key])) as string[];
+    const ids = (v.ids ?? Object.keys(v).filter(key => /^[ir]\d+$/.test(key)).map(key => v[key])) as string[];
     requestLog.push({ query: name, at, ids });
     const data = (value: object, errors?: object[]) => send({ data: { ...value, rateLimit: { cost: 1 } }, errors });
     const nums = (id: string) => target(Number(id.split("-").at(-1)));
@@ -166,8 +177,43 @@ export async function fixture(t: TestContext) {
       case "Identity": return unavailable ? send({ message: "Bad credentials" }, 401) : data({ viewer: { id: actor } });
       case "Resolve": {
         const item = target(Number(v.number));
-        return data({ repository: { issueOrPullRequest: { __typename: item.kind, id: item.id, number: item.number,
-          repository: { name: "demo", owner: { login: "acme" } } } } });
+        const repository = { name: "demo", owner: { login: "acme" } };
+        return data({ repository: { issueOrPullRequest: { __typename: item.kind, id: item.id, number: item.number, repository,
+          ...(v.merge === true && item.kind === "PullRequest" && {
+            state: item.state, baseRepository: repository, baseRefOid: item.baseTip, headRefOid: item.head,
+            potentialMergeCommit: item.testMergeSha ? { oid: item.testMergeSha } : null,
+            headRepository: item.headRepo, mergeCommit: item.mergeSha ? { oid: item.mergeSha } : null,
+          }),
+        } } });
+      }
+      case "ResolveCommit": {
+        assert.match(query, /object\(oid:\$sha\)/);
+        const path = `${v.owner}/${v.repo}`.toLowerCase();
+        const [login, name] = path.split("/");
+        const objects = repositories.get(path);
+        const commit = objects?.get(String(v.sha));
+        return data({ repository: objects ? { id: `repo:${path}`, owner: { login }, name, object: commit ? { oid: commit.sha } : null } : null });
+      }
+      case "CommitChecks": {
+        const errors: object[] = [];
+        const aliases = ids.map((id, i) => {
+          assert(query.includes(`a${i}: node(id:$r${i})`) && query.includes(`object(oid:$s${i})`), query);
+          const key = `a${i}`;
+          const repo = id.slice("repo:".length);
+          const commit = repositories.get(repo)?.get(String(v[`s${i}`]));
+          const oid = commit?.sha;
+          const cursor = v[`c${i}`];
+          const deep = cursor != null;
+          assert.equal(v.size, deep ? 100 : 25);
+          if (hidden.has(id) || (deep && badCommitPage.has(repo))) {
+            errors.push({ path: [key, "object", "statusCheckRollup"], message: "commit checks inaccessible" });
+            return [key, { id, object: { id: `git:${id}:${oid}`, oid, statusCheckRollup: null } }];
+          }
+          const statusCheckRollup = commit?.checks
+            ? { contexts: contexts({ checks: commit.checks }, Number(cursor ?? 0), Number(v.size)) } : null;
+          return [key, { id, object: commit ? { id: `git:${id}:${oid}`, oid, statusCheckRollup } : null }];
+        });
+        return data(Object.fromEntries(aliases), errors);
       }
       case "Poll": {
         if (throttle) {
@@ -214,7 +260,7 @@ export async function fixture(t: TestContext) {
   }
 
   return {
-    dir, env, cli, json, status, target, hidden, badTimeline, badCheckPage, badReview, requestLog,
+    dir, env, cli, json, status, target, commit, hidden, badTimeline, badCheckPage, badCommitPage, badReview, requestLog,
     get now() { return at; }, get notModified() { return restNotModified; },
     setUnavailable(value: boolean) { unavailable = value; }, setActor(value: string) { actor = value; },
     throttleNext() { throttle = true; },

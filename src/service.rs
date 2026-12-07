@@ -267,6 +267,50 @@ impl App {
         Ok(())
     }
 
+    async fn add_watch(&self, input: &str, sub: Subscription<'_>, mode: AddMode) -> Result<Value> {
+        consumer(sub.consumer)?;
+        ensure!(
+            (1..=MAX_TTL).contains(&sub.ttl),
+            "watch duration must be between 1s and 7d"
+        );
+        let selector: Selector = input.parse()?;
+        match mode {
+            AddMode::Numbered => ensure!(
+                matches!(selector.selection, Selection::Numbered { .. }),
+                "expected a PR or issue selector"
+            ),
+            AddMode::Commit => ensure!(
+                matches!(selector.selection, Selection::Commit(_)),
+                "expected a commit URL or owner/repo@SHA"
+            ),
+            AddMode::LandingCommit => ensure!(
+                matches!(
+                    selector.selection,
+                    Selection::Numbered {
+                        kind: None | Some(Resource::Pull),
+                        ..
+                    }
+                ),
+                "--merge-commit requires a pull request"
+            ),
+        }
+        let merge_commit = matches!(mode, AddMode::LandingCommit);
+        let target = {
+            let mut github = self.github.lock().await;
+            self.authenticate(&mut github).await?;
+            github.resolve(&selector, merge_commit).await?
+        };
+        // A PR alias must keep identifying the PR watch, not its landing commit.
+        let alias = if merge_commit {
+            target.selector().key()
+        } else {
+            selector.key()
+        };
+        let watched = self.store()?.add(&target, &alias, sub, now())?;
+        self.changed();
+        Ok(serde_json::to_value(watched)?)
+    }
+
     async fn request(&self, request: Request) -> Result<Value> {
         let at = now();
         if self.store()?.expire(at)? {
@@ -280,25 +324,29 @@ impl App {
                 until,
                 groups,
             } => {
-                consumer(&to)?;
-                ensure!(
-                    (1..=MAX_TTL).contains(&ttl),
-                    "watch duration must be between 1s and 7d"
-                );
-                let selector: Selector = target.parse()?;
-                let target = {
-                    let mut github = self.github.lock().await;
-                    self.authenticate(&mut github).await?;
-                    github.resolve(&selector).await?
-                };
-                let watched = self.store()?.add(
+                self.add_watch(
                     &target,
-                    &selector.key(),
                     Subscription::new(&to, ttl, until, &groups),
-                    now(),
-                )?;
-                self.changed();
-                Ok(serde_json::to_value(watched)?)
+                    AddMode::Numbered,
+                )
+                .await
+            }
+            Request::AddCommit {
+                target,
+                consumer: to,
+                ttl,
+                merge_commit,
+            } => {
+                self.add_watch(
+                    &target,
+                    Subscription::new(&to, ttl, Until::Expiry, &[Group::Ci]),
+                    if merge_commit {
+                        AddMode::LandingCommit
+                    } else {
+                        AddMode::Commit
+                    },
+                )
+                .await
             }
             Request::List { consumer, history } => Ok(serde_json::to_value(
                 self.store()?.list(&consumer, history)?,
@@ -348,14 +396,20 @@ impl App {
                 let db = self.store()?;
                 let jobs = db.jobs(at)?;
                 let rate = self.github.try_lock().ok().map(|g| g.rates());
-                let coverage=jobs.iter().map(|j|json!({
+                let coverage=jobs.iter().map(|j| {
+                    let mut row = json!({
                     "target":j.target.url(),"last_ok_at":j.poll.last_ok,"next_poll_at":j.poll.next_poll,
-                    "next_sweep_at":(j.target.kind==Resource::Pull).then_some(j.poll.next_sweep),
+                    "next_sweep_at":j.target.is_pull().then_some(j.poll.next_sweep),
                     "base_error":j.poll.base_error,"ci_error":j.poll.ci_error,"sweep_error":j.poll.sweep_error,
                     "timeline_paging":j.poll.timeline.is_some(), "finalizing":j.finalizing,
                     "ci_paging":j.poll.check_scan.is_some(),"reviews_to_hydrate":j.poll.pending_reviews.len(),
-                    "hydrate_error":j.poll.hydrate_error,"inline_checkpoint":(j.target.kind==Resource::Pull).then_some(j.poll.inline_checkpoint),
-                })).collect::<Vec<_>>();
+                    "hydrate_error":j.poll.hydrate_error,"inline_checkpoint":j.target.is_pull().then_some(j.poll.inline_checkpoint),
+                    });
+                    if j.target.commit_sha().is_some() {
+                        row["failing_checks"] = json!(j.poll.failing_checks().collect::<Vec<_>>());
+                    }
+                    row
+                }).collect::<Vec<_>>();
                 Ok(
                     json!({"running":true,"pid":std::process::id(),"version":env!("CARGO_PKG_VERSION"),"state_dir":self.state,"active_watches":db.active(None,at)?,"targets":jobs.len(),"rate":rate,"coverage":coverage}),
                 )
@@ -405,11 +459,23 @@ impl App {
             }
             for delivery in events {
                 after = delivery.id;
-                protocol::send(stream, &Frame::Event { delivery }).await?;
+                protocol::send(
+                    stream,
+                    &Frame::Event {
+                        delivery: Box::new(delivery),
+                    },
+                )
+                .await?;
             }
         }
         protocol::send(stream, &Frame::End).await
     }
+}
+
+enum AddMode {
+    Numbered,
+    Commit,
+    LandingCommit,
 }
 
 struct InFlight<'a>(&'a AtomicUsize);
@@ -533,6 +599,7 @@ pub async fn run(paths: Paths, detached: bool) -> Result<()> {
 }
 
 pub async fn request(paths: &Paths, start: Start, request: Request) -> Result<Option<Value>> {
+    let adding_commit = matches!(request, Request::AddCommit { .. });
     let Some(mut stream) = connect(paths, start).await? else {
         return Ok(None);
     };
@@ -553,6 +620,9 @@ pub async fn request(paths: &Paths, start: Start, request: Request) -> Result<Op
     match result {
         Some(Frame::Ok { value }) => Ok(Some(value)),
         Some(Frame::Error { message }) => bail!("{message}"),
+        _ if adding_commit => bail!(
+            "service disconnected while adding a commit watch; if upgrading, run `agent-pr-alerts service stop` and retry with the new CLI"
+        ),
         _ => bail!("service disconnected before returning a result"),
     }
 }
