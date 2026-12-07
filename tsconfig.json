@@ -11,5 +11,5 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["packages/pi/*.ts", "mise/tasks/**/*.ts", "scripts/*.ts", "test/*.ts"]
+  "include": ["packages/amp/*.ts", "packages/pi/*.ts", "mise/tasks/**/*.ts", "scripts/*.ts", "test/*.ts"]
 }

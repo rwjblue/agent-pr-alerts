@@ -101,6 +101,12 @@ The [native Antigravity plugin](docs/antigravity.md) loads the shared skill
 for named-inbox watch and read operations. It does not start scheduled
 polling turns or wake the CLI.
 
+## Amp (preview)
+
+The [local Amp plugin](packages/amp/README.md) links a displayed saved thread
+to a watch and inbox, with passive notices only. Automatic wake needs a
+verified live-client binding.
+
 ## Other coding agents
 
 Install the portable skill from the binary. No Node.js, GitHub credentials,

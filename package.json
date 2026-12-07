@@ -8,6 +8,7 @@
     "test": "node --test test/*.test.ts"
   },
   "devDependencies": {
+    "@ampcode/plugin": "0.0.0-20261207001343-g138d65e",
     "@earendil-works/pi-coding-agent": "1.8.0",
     "@types/node": "26.6.11",
     "typebox": "1.4.8",

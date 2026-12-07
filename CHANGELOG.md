@@ -7,6 +7,10 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Watch a PR and see passive unread notices in a saved local Amp
+  thread.
+  ([#17](https://github.com/rwjblue/agent-pr-alerts/pull/17))
+
 - Install the Agent PR Alerts skill through the Antigravity CLI.
   ([#16](https://github.com/rwjblue/agent-pr-alerts/pull/16))
 
