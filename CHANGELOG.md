@@ -7,6 +7,9 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Install the Agent PR Alerts skill through the Antigravity CLI.
+  ([#16](https://github.com/rwjblue/agent-pr-alerts/pull/16))
+
 - Install the Agent PR Alerts skill through the Copilot CLI plugin
   marketplace.
   ([#15](https://github.com/rwjblue/agent-pr-alerts/pull/15))

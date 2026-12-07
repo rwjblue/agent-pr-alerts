@@ -1,0 +1,13 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agent-pr-alerts",
+  "displayName": "Agent PR Alerts",
+  "version": "0.1.0",
+  "description": "Watch GitHub pull requests and issues and read feedback from a named local inbox.",
+  "author": { "name": "rwjblue" },
+  "repository": "https://github.com/rwjblue/agent-pr-alerts",
+  "suggestedPrompts": [
+    "Use Agent PR Alerts to watch a GitHub pull request. Ask me for the target and a named inbox.",
+    "Check for GitHub feedback in my Agent PR Alerts inbox. Ask me for its name if needed."
+  ]
+}

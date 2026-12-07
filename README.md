@@ -95,6 +95,12 @@ not an integration with Cursor's agent chat or CLI.
 The [native Copilot CLI plugin](docs/copilot-cli.md) installs the shared
 skill for named-inbox watch and read operations. It does not wake the CLI.
 
+## Antigravity CLI (pull)
+
+The [native Antigravity plugin](docs/antigravity.md) loads the shared skill
+for named-inbox watch and read operations. It does not start scheduled
+polling turns or wake the CLI.
+
 ## Other coding agents
 
 Install the portable skill from the binary. No Node.js, GitHub credentials,
