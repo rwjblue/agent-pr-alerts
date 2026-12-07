@@ -85,7 +85,7 @@ enum WatchCommand {
         /// Watch the actual landing commit of an already-merged PR instead of the PR.
         #[arg(long)]
         merge_commit: bool,
-        /// Restrict inbox notices to these groups; default is all.
+        /// Restrict notices to these groups; default is all applicable groups.
         #[arg(long, value_enum, value_delimiter = ',')]
         events: Vec<Group>,
         #[arg(long)]

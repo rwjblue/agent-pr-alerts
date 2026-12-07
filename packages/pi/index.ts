@@ -13,6 +13,7 @@ type Snapshot = Counts & { cursor: number; paused: boolean; new_unread: number }
 const labels: Record<string, string> = {
   comment_created: "new comment", review_submitted: "review submitted", review_dismissed: "review dismissed",
   review_comment_created: "inline comment", check_failed: "check failed", check_recovered: "check recovered",
+  merge_conflict_detected: "merge conflict detected",
   head_changed: "new head commit", ready_for_review: "ready for review",
   closed: "closed", reopened: "reopened", merged: "merged",
 };

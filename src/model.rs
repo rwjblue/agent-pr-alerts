@@ -318,6 +318,7 @@ pub enum Group {
     Reviews,
     Ci,
     State,
+    Conflicts,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -329,6 +330,7 @@ pub enum EventKind {
     ReviewCommentCreated,
     CheckFailed,
     CheckRecovered,
+    MergeConflictDetected,
     HeadChanged,
     ReadyForReview,
     Closed,
@@ -342,6 +344,7 @@ impl EventKind {
             Self::CommentCreated | Self::ReviewCommentCreated => Group::Comments,
             Self::ReviewSubmitted | Self::ReviewDismissed => Group::Reviews,
             Self::CheckFailed | Self::CheckRecovered => Group::Ci,
+            Self::MergeConflictDetected => Group::Conflicts,
             Self::HeadChanged
             | Self::ReadyForReview
             | Self::Closed
@@ -366,6 +369,7 @@ impl EventKind {
             Self::ReviewCommentCreated => "new inline review comment",
             Self::CheckFailed => "check failed",
             Self::CheckRecovered => "check recovered",
+            Self::MergeConflictDetected => "merge conflict detected",
             Self::HeadChanged => "head changed",
             Self::ReadyForReview => "ready for review",
             Self::Closed => "closed",
@@ -484,6 +488,10 @@ pub struct TimelineScan {
 pub struct PollState {
     pub state: Option<State>,
     pub head: Option<String>,
+    #[serde(default)]
+    pub conflict_active: bool,
+    #[serde(default)]
+    pub conflict_episode: u64,
     pub checks: BTreeMap<String, Check>,
     // Keep the last known failure through a pending rerun. Absence isn't recovery.
     pub failures: BTreeMap<String, Check>,
@@ -584,6 +592,20 @@ mod tests {
         assert!("org/thing#0".parse::<Selector>().is_err());
         assert_eq!(ttl("7d").unwrap(), MAX_TTL);
         assert!(ttl("8d").is_err());
+    }
+
+    #[test]
+    fn poll_snapshot_without_conflict_fields_starts_unlatched() {
+        let mut legacy = serde_json::to_value(PollState::fresh(123)).unwrap();
+        let fields = legacy.as_object_mut().unwrap();
+        fields.remove("conflict_active");
+        fields.remove("conflict_episode");
+        fields.insert("head".into(), serde_json::json!("existing-head"));
+        let poll: PollState = serde_json::from_value(legacy).unwrap();
+        assert_eq!(poll.head.as_deref(), Some("existing-head"));
+        assert_eq!(poll.timeline_checkpoint, 123);
+        assert!(!poll.conflict_active);
+        assert_eq!(poll.conflict_episode, 0);
     }
 
     #[test]

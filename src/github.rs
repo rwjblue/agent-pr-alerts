@@ -41,6 +41,8 @@ pub struct Base {
     pub state: State,
     pub terminal_at: Option<i64>,
     pub head: Option<String>,
+    // None is inconclusive or not applicable; it is not evidence of resolution.
+    pub merge_conflict: Option<bool>,
     pub facts: Vec<Fact>,
     pub reviews: Vec<String>,
     pub since: i64,
@@ -642,7 +644,7 @@ impl Github {
                     timelineItems(since:$since,after:$after,first:20,itemTypes:[ISSUE_COMMENT,CLOSED_EVENT,REOPENED_EVENT]) { ISSUE_FIELDS }
                 }
                 ... on PullRequest {
-                    state closedAt mergedAt headRefOid
+                    state closedAt mergedAt headRefOid mergeable
                     commits(last:1) { nodes { commit { id oid statusCheckRollup {
                         contexts(first:25) { CHECK_COUNTS pageInfo { hasNextPage endCursor } nodes { CHECK_FIELDS } }
                     } } } }
@@ -669,6 +671,7 @@ impl Github {
                 let path = [json!("nodes"), json!(i)];
                 let mut timeline_error = None;
                 let mut ci_error = None;
+                let mut mergeability_failed = false;
                 for err in reply
                     .errors
                     .iter()
@@ -678,12 +681,16 @@ impl Github {
                     match err["path"][2].as_str() {
                         Some("commits") => ci_error = Some(message),
                         Some("timelineItems") => timeline_error = Some(message),
+                        Some("mergeable") => mergeability_failed = true,
                         _ => bail!("GitHub GraphQL: {message}"),
                     }
                 }
                 let mut base = parse_base(node, since, started, timeline_error)?;
                 if let Some(err) = ci_error {
                     base.ci = Err(anyhow!("check list incomplete: {err}"));
+                }
+                if mergeability_failed {
+                    base.merge_conflict = None;
                 }
                 Ok(base)
             })
@@ -962,6 +969,11 @@ fn parse_base(
         _ => bail!("GitHub returned an unknown target state"),
     };
     let head = node["headRefOid"].as_str().map(str::to_owned);
+    let merge_conflict = match node["mergeable"].as_str() {
+        Some("CONFLICTING") => Some(true),
+        Some("MERGEABLE") => Some(false),
+        _ => None,
+    };
     let terminal_at = time(
         &node[if state == State::Merged {
             "mergedAt"
@@ -996,6 +1008,7 @@ fn parse_base(
         state,
         terminal_at,
         head,
+        merge_conflict,
         facts: timeline.facts,
         reviews: timeline.reviews,
         since,

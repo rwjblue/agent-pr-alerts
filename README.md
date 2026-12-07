@@ -123,11 +123,26 @@ agent-pr-alerts watch add 'https://github.com/OWNER/REPO/pull/42' --consumer tri
 agent-pr-alerts events inbox --consumer trial
 ```
 
-Adding a watch starts the service. The first scan establishes a baseline; only
-new activity observed after that scan goes into the inbox. If nothing is showing
-up, run `agent-pr-alerts doctor` and check that the target has had a successful
-scan. To test delivery, wait for that scan, then post a new comment yourself on
-a PR or issue you control.
+Adding a watch starts the service. Most alerts cover new activity rather than
+history. If nothing is showing up, run `agent-pr-alerts doctor` and check that
+the target has had a successful scan. To test delivery, wait for that scan,
+then post a new comment yourself on a PR or issue you control.
+
+## Watch for PR merge conflicts
+
+Default PR watches include merge conflicts. To get only conflict alerts:
+
+```sh
+agent-pr-alerts watch add 'https://github.com/OWNER/REPO/pull/42' --events conflicts --consumer trial
+```
+
+A conflict alerts once when GitHub first reports it on an open PR, even if the
+PR is already conflicting when polling starts. Pending mergeability does not
+clear the alert. Once GitHub reports the PR is mergeable again, a later conflict
+can alert again, even with the same head commit. This is an observed GitHub
+status, not a prediction or a check of branch protection, CI, or merge queues.
+Conflicts don't stop the watch. With explicit `--events` filters, include
+`conflicts` to receive these alerts; issue and commit watches don't support it.
 
 ## Watch CI on a commit
 
@@ -216,7 +231,8 @@ agent-pr-alerts watch remove 'OWNER/REPO#42' --consumer trial
   missed reviews have a separate ten-minute reconciliation pass. CI alerts
   cover observed failures and recoveries on the current PR head or the exact
   watched commit. They do not track every transient run, predict mergeability,
-  or follow merge-queue checks. Comment edits, deletions,
+  or follow merge-queue checks. Conflict alerts depend on GitHub recomputing
+  mergeability, including after changes to the base branch. Comment edits, deletions,
   and activity that disappears between scans aren't tracked. Use `doctor --json`
   to inspect target coverage, delays, and API usage.
 

@@ -631,6 +631,8 @@ pub async fn run(paths: Paths, detached: bool) -> Result<()> {
 
 pub async fn request(paths: &Paths, start: Start, request: Request) -> Result<Option<Value>> {
     let adding_commit = matches!(request, Request::AddCommit { .. });
+    let adding_conflicts =
+        matches!(&request, Request::Add { groups, .. } if groups.contains(&Group::Conflicts));
     let Some(mut stream) = connect(paths, start).await? else {
         return Ok(None);
     };
@@ -653,6 +655,9 @@ pub async fn request(paths: &Paths, start: Start, request: Request) -> Result<Op
         Some(Frame::Error { message }) => bail!("{message}"),
         _ if adding_commit => bail!(
             "service disconnected while adding a commit watch; if upgrading, run `agent-pr-alerts service stop` and retry with the new CLI"
+        ),
+        _ if adding_conflicts => bail!(
+            "service disconnected while adding a conflict watch; if upgrading, run `agent-pr-alerts service stop` and retry with the new CLI"
         ),
         _ => bail!("service disconnected before returning a result"),
     }

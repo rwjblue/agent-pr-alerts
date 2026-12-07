@@ -55,7 +55,7 @@ test("concurrent first adds share polling, and durable replay outlives active wa
   await eventually(() => last.rows, rows => rows.length === 1);
   await f.cli("watch", "remove", String(b.id), "--consumer", "pi:b");
   assert.deepEqual(await last.end, { code: 0, stderr: "" });
-  await eventually(f.status, s => !s.running);
+  await f.waitForStop();
   const requests = f.requestLog.length;
   const replay = await f.cli("events", "follow", "--consumer", "pi:b");
   assert.equal((JSON.parse(replay) as Delivery).id, other.id);
@@ -186,7 +186,7 @@ test("timeline pages, delayed draft review, old-thread reply and lifecycle recon
   assert(!(await f.inbox("always")).some(row => row.kind === "review_comment_created"));
   // Failed hydration must survive a restart even after the review itself is committed.
   process.kill(waiting.pid!, "SIGKILL");
-  await eventually(f.status, s => !s.running);
+  await f.waitForStop();
   f.badReview.clear();
   await f.time(epoch + 662);
   await f.cli("service", "start");
@@ -318,7 +318,10 @@ for (const size of [30, 100]) {
     for (let i = 1; i <= size; i++) f.target(i).timeline.push(comment(i, epoch + 246));
     await f.time(epoch + 305);
     const arrivals = await eventually(() => f.inbox("primary"), rows => rows.length === size);
-    const lags = arrivals.map(row => row.observed_at - row.source_at).sort((a, b) => a - b);
+    const lags = arrivals.map(row => {
+      assert(row.source_at !== null);
+      return row.observed_at - row.source_at;
+    }).sort((a, b) => a - b);
     assert(lags[Math.ceil(size * .95) - 1] <= 90);
     const batches = f.requestLog.filter(row => row.at === epoch + 305 && row.query === "Poll");
     assert.equal(batches.length, Math.ceil(size / 20));

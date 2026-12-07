@@ -164,7 +164,7 @@ test("commit CI paginates, handles partial results and reruns, and survives rest
   const failed = events.find(row => row.kind === "check_failed")!;
   await f.cli("events", "ack", String(failed.id), "--consumer", "ci");
   await f.cli("service", "stop");
-  await eventually(f.status, s => !s.running);
+  await f.waitForStop(true);
   await f.cli("service", "start");
 
   commit.checks[151] = { ...check(151, "FAILURE", at + 1), status: "IN_PROGRESS", conclusion: null };
