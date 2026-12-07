@@ -5,6 +5,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-07
+
 ### Fixed
 
 - Install or update the Pi extension from npm. The 0.1.1 CLI shipped, but its
@@ -39,6 +41,7 @@ Versions follow [Semantic Versioning](https://semver.org/).
   to summarize new feedback when you're ready.
   ([#1](https://github.com/rwjblue/agent-pr-alerts/pull/1))
 
-[unreleased]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.1...HEAD
+[unreleased]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/rwjblue/agent-pr-alerts/tree/v0.1.0
