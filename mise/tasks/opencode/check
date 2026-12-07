@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+#MISE description="Typecheck and test the isolated OpenCode adapter"
+#MISE depends=["opencode:setup"]
+set -euo pipefail
+npm --prefix packages/opencode run typecheck
+npm --prefix packages/opencode test

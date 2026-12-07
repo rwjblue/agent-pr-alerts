@@ -24,3 +24,4 @@ jobs:
       - run: mise run check
       - run: mise run test
       - run: mise run release:pi
+      - run: mise run opencode:check
