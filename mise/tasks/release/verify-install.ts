@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { verifySkill } from "../../../scripts/verify-skill.ts";
 
 const tag = process.env.GITHUB_REF_NAME;
 const repo = process.env.GITHUB_REPOSITORY;
@@ -28,6 +29,7 @@ try {
   const version = invoke("exec", "--", "agent-pr-alerts", "--version").trim();
   if (version !== `agent-pr-alerts ${tag.slice(1)}`) throw new Error(`Unexpected binary: ${version}`);
   console.log(version);
+  verifySkill((...args) => invoke("exec", "--", "agent-pr-alerts", ...args), join(scratch, "skills"));
   console.log(invoke("exec", "--", "agent-pr-alerts", "doctor"));
 } finally {
   rmSync(scratch, { recursive: true, force: true });

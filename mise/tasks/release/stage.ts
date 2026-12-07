@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { command } from "../../../scripts/command.ts";
+import { verifySkill } from "../../../scripts/verify-skill.ts";
 
 const platform = process.platform === "darwin" ? "macos" : process.platform;
 const arch = process.arch;
@@ -26,8 +27,10 @@ command("tar", ["-czf", archive, "-C", target, "agent-pr-alerts"]);
 const scratch = mkdtempSync(join(tmpdir(), "agent-pr-alerts-stage-"));
 try {
   command("tar", ["-xzf", archive, "-C", scratch]);
-  command(join(scratch, "agent-pr-alerts"), ["--version"]);
-  command(join(scratch, "agent-pr-alerts"), ["watch", "add", "--help"]);
+  const binary = join(scratch, "agent-pr-alerts");
+  command(binary, ["--version"]);
+  command(binary, ["watch", "add", "--help"]);
+  verifySkill((...args) => execFileSync(binary, args, { cwd: scratch, encoding: "utf8" }), join(scratch, "skills"));
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

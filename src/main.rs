@@ -6,7 +6,12 @@ use agent_pr_alerts::{
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+};
+
+mod skill;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -17,6 +22,31 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    #[command(flatten)]
+    Alerts(AlertsAction),
+    /// Show or install the agent skill.
+    Skill {
+        #[command(subcommand)]
+        command: SkillCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillCommand {
+    /// Print the agent guide for this version as Markdown.
+    Show,
+    /// Install the bundled skill offline.
+    ///
+    /// Installs in $HOME/.agents/skills and in $HOME/.claude/skills if $HOME/.claude exists.
+    Install {
+        /// Install only in this skills root instead of the default locations.
+        #[arg(long, value_name = "SKILLS_ROOT")]
+        dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AlertsAction {
     /// Register, list, or stop expiring watches.
     Watch {
         #[command(subcommand)]
@@ -237,9 +267,24 @@ async fn required(paths: &Paths, start: Start, req: Request) -> Result<Value> {
 }
 
 async fn execute(cli: Cli) -> Result<()> {
-    let p = Paths::new()?;
     match cli.command {
-        Action::Watch { command } => match command {
+        Action::Alerts(action) => execute_alerts(action).await,
+        Action::Skill { command } => match command {
+            SkillCommand::Show => {
+                io::stdout().lock().write_all(skill::GUIDE)?;
+                Ok(())
+            }
+            SkillCommand::Install { dir } => {
+                skill::install(dir.as_deref(), &mut io::stdout().lock())
+            }
+        },
+    }
+}
+
+async fn execute_alerts(action: AlertsAction) -> Result<()> {
+    let p = Paths::new()?;
+    match action {
+        AlertsAction::Watch { command } => match command {
             WatchCommand::Add {
                 target,
                 consumer,
@@ -323,7 +368,7 @@ async fn execute(cli: Cli) -> Result<()> {
                 }
             }
         },
-        Action::Events { command } => match command {
+        AlertsAction::Events { command } => match command {
             EventCommand::Inbox {
                 consumer,
                 limit,
@@ -426,10 +471,10 @@ async fn execute(cli: Cli) -> Result<()> {
                 }
             }
         },
-        Action::Service {
+        AlertsAction::Service {
             command: ServiceCommand::Run { detached },
         } => service::run(p, detached).await?,
-        Action::Service {
+        AlertsAction::Service {
             command: ServiceCommand::Start { json },
         } => {
             let v = required(&p, Start::Resume, Request::Status).await?;
@@ -439,7 +484,7 @@ async fn execute(cli: Cli) -> Result<()> {
                 text("Service started (exits when there are no watches).")?;
             }
         }
-        Action::Service {
+        AlertsAction::Service {
             command: ServiceCommand::Stop { json },
         } => {
             let v = service::request(&p, Start::Never, Request::Stop)
@@ -455,8 +500,8 @@ async fn execute(cli: Cli) -> Result<()> {
                 })?;
             }
         }
-        Action::Doctor { json }
-        | Action::Service {
+        AlertsAction::Doctor { json }
+        | AlertsAction::Service {
             command: ServiceCommand::Status { json },
         } => {
             let v=service::request(&p,Start::Never,Request::Status).await?.unwrap_or_else(||json!({"running":false,"explicitly_stopped":p.stopped(),"state_dir":p.state}));
