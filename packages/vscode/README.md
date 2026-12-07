@@ -29,3 +29,18 @@ binary path.
 The local VSIX is for desktop VS Code on macOS/Linux with the matching CLI.
 SSH, WSL, dev containers and web are not supported. Uninstalling the
 extension leaves the local service and inboxes intact.
+
+## Cursor editor (compatibility preview)
+
+Use the **same VSIX** in a desktop Cursor build that exposes the VS Code
+extension host. There is no separate Cursor release or Agent Plugin to
+install. Run `sh verify-cursor.sh FILE.vsix` from this directory to verify
+installation and listing in a disposable profile. If the shell command
+isn't named `cursor`, pass its absolute path as `CURSOR_BIN`. The verifier
+does not open the editor or test notifications.
+
+In a disposable local editor window, follow the same command-palette
+steps above. This preview has not been runtime-tested on Cursor. The
+extension does not attach to Composer, the Agents Window, or the Cursor
+or Grok CLI. If your build lacks a compatible extension host, use
+`agent-pr-alerts events follow --consumer NAME` in a separate terminal.

@@ -7,6 +7,10 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Try the shared VSIX in a compatible Cursor editor build without
+  modifying your normal profile.
+  ([#14](https://github.com/rwjblue/agent-pr-alerts/pull/14))
+
 - See PR alerts and manage a named inbox from a local VS Code window.
   ([#13](https://github.com/rwjblue/agent-pr-alerts/pull/13))
 

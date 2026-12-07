@@ -86,7 +86,9 @@ separate from the portable skill and does not support wake or Desktop.
 
 The [local VSIX](packages/vscode/README.md) shows a count and toast in a desktop
 window for a named inbox you select. It does not attach to the focused Copilot
-chat or start turns. You can use it without enabling Copilot.
+chat or start turns. You can use it without enabling Copilot. The same VSIX
+has a [Cursor editor compatibility preview](packages/vscode/README.md#cursor-editor-compatibility-preview),
+not an integration with Cursor's agent chat or CLI.
 
 ## Other coding agents
 
