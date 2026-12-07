@@ -11,6 +11,9 @@ Versions follow [Semantic Versioning](https://semver.org/).
   or changing the tools available for the operator's task.
   ([#11](https://github.com/rwjblue/agent-pr-alerts/pull/11))
 
+- Wake the displayed OpenCode 2 chat when fresh GitHub feedback arrives.
+  ([#10](https://github.com/rwjblue/agent-pr-alerts/pull/10))
+
 - Wake a saved Claude Code terminal chat when fresh GitHub feedback arrives,
   so Claude can continue work you've already asked it to do.
   ([#9](https://github.com/rwjblue/agent-pr-alerts/pull/9))

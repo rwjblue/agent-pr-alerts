@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+#MISE description="Install the isolated OpenCode developer SDK"
+#MISE sources=["packages/opencode/package.json", "packages/opencode/package-lock.json"]
+#MISE outputs=["packages/opencode/node_modules/.package-lock.json"]
+set -euo pipefail
+npm --prefix packages/opencode ci --ignore-scripts --no-audit --no-fund

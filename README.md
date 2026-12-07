@@ -73,6 +73,12 @@ open, saved terminal chat when new feedback arrives, using Claude's normal
 permissions and the operator's existing instructions. The preview requires
 a checkout binary with `events snapshot` and Claude Code CLI 2.1.335 or later.
 
+## OpenCode (preview)
+
+The [OpenCode 2 terminal plugin](packages/opencode/README.md) links the displayed
+saved chat to its local inbox and wakes it for new feedback. This preview
+targets 2.4.5 in a local terminal. Desktop and remote servers are not supported.
+
 ## Other coding agents
 
 Install the portable skill from the binary. No Node.js, GitHub credentials,
