@@ -24,8 +24,8 @@ agent-pr-alerts --version
 
 If mise's minimum release age hides a fresh version from `@latest`, pin it
 explicitly: `mise use -g github:rwjblue/agent-pr-alerts@0.1.0`. See
-[GitHub Releases](https://github.com/rwjblue/agent-pr-alerts/releases) for versions
-and downloads.
+[GitHub Releases](https://github.com/rwjblue/agent-pr-alerts/releases) for downloads
+and the [changelog](CHANGELOG.md) for what's changed.
 
 If `mise exec -- agent-pr-alerts --version` works but `agent-pr-alerts --version`
 doesn't, [activate mise](https://mise.jdx.dev/dev-tools/shims.html) in the shell

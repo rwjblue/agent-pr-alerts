@@ -25,4 +25,4 @@ const sums = names.map(name => {
 });
 writeFileSync("dist/SHA256SUMS", sums.join("\n") + "\n");
 command("gh", ["release", "create", tag, ...names.map(name => join("dist",name)), "dist/SHA256SUMS",
-  "--repo", repo, "--verify-tag", "--generate-notes"]);
+  "--repo", repo, "--verify-tag", "--title", tag, "--notes-file", "dist/release-notes.md"]);

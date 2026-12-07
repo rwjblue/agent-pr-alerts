@@ -1,0 +1,29 @@
+# Changelog
+
+Notable changes are grouped according to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+Versions follow [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- Check what changed before upgrading in the GitHub release notes or in
+  `CHANGELOG.md` shipped with the Pi extension.
+  ([#3](https://github.com/rwjblue/agent-pr-alerts/pull/3))
+
+## [0.1.0] - 2026-12-06
+
+### Added
+
+- Watch GitHub pull requests and issues for new comments, reviews, CI changes,
+  and state changes with the prebuilt CLI on macOS arm64 or Linux x64.
+  ([#1](https://github.com/rwjblue/agent-pr-alerts/pull/1))
+- Get notices in the Pi chat that registered a watch without starting a model
+  turn. Updates wait in that chat's inbox while it is closed.
+  ([#1](https://github.com/rwjblue/agent-pr-alerts/pull/1))
+- Watch from other coding agents with the portable skill, then ask the agent
+  to summarize new feedback when you're ready.
+  ([#1](https://github.com/rwjblue/agent-pr-alerts/pull/1))
+
+[unreleased]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/rwjblue/agent-pr-alerts/tree/v0.1.0
