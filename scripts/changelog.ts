@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-const stable = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+export const stable = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+
+export function compareVersions(a: string, b: string) {
+  assert.match(a, stable);
+  assert.match(b, stable);
+  const left = a.split(".").map(BigInt), right = b.split(".").map(BigInt);
+  const index = left.findIndex((part, i) => part !== right[i]);
+  return index < 0 ? 0 : left[index] > right[index] ? 1 : -1;
+}
 const categories = /^(Added|Changed|Deprecated|Removed|Fixed|Security)$/;
 
 export function parseChangelog(text: string) {
@@ -49,11 +57,7 @@ export function promote(text: string, version: string, date = new Date().toISOSt
   const { intro, body, links, sections, entries } = parseChangelog(text);
   const previous = entries[1]?.version, previousSection = sections[1];
   assert.ok(previous && previousSection, "Seed the changelog with the previous release.");
-  const from = previous.split(".").map(BigInt);
-  const to = version.split(".").map(BigInt);
-  const diff = to.findIndex((part, i) => part !== from[i]);
-  const before = from[diff], after = to[diff];
-  assert.ok(before !== undefined && after !== undefined && after > before, `Release version must be greater than ${previous}.`);
+  assert.ok(compareVersions(version, previous) > 0, `Release version must be greater than ${previous}.`);
   const notes = checkedNotes(entries[0]?.notes);
   const compare = /^\[unreleased\]: (https:\/\/github\.com\/[^/\s]+\/[^/\s]+)\/compare\/v[^\s]+\.\.\.HEAD$/im;
   const [, repo] = links.match(compare) ?? [];

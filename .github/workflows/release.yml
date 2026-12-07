@@ -4,12 +4,25 @@ on:
   push:
     tags: ['v[0-9]*']
 
+# Tag one release at a time; do not cancel a publisher already in progress.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   release-notes:
     runs-on: ubuntu-24.04
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.prepare.outputs.digest }}
+      publish-pi: ${{ steps.prepare.outputs.publish-pi }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -17,28 +30,72 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
       - name: Verify release tag and generate release notes
+        id: prepare
         run: |
+          set -euo pipefail
           mkdir -p dist
           mise exec -- bash scripts/check-release.sh > dist/release-notes.md
+          publish_pi=$(node scripts/release.ts publish-pi)
+          echo "publish-pi=$publish_pi" >> "$GITHUB_OUTPUT"
+          sha256sum dist/release-notes.md | awk '{print "digest=" $1}' >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload
         with:
           name: release-notes
           path: dist/release-notes.md
           if-no-files-found: error
-  archives:
+          retention-days: 30
+
+  linux:
     needs: release-notes
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            platform: linux-x64
-          - os: macos-15
-            platform: macos-arm64
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       id-token: write
       attestations: write
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.digests.outputs.linux }}
+      pi-digest: ${{ steps.digests.outputs.pi }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+      - run: mise run check
+      - run: mise run test
+      - run: mise run release:stage
+      - run: mise run release:pi --behavior
+      - run: mise run release:pi-compat
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: dist/*.t*gz
+      - name: Record checked archive digests
+        id: digests
+        run: |
+          sha256sum "dist/agent-pr-alerts-$GITHUB_REF_NAME-linux-x64.tar.gz" | awk '{print "linux=" $1}' >> "$GITHUB_OUTPUT"
+          sha256sum "dist/rwjblue-pi-agent-pr-alerts-${GITHUB_REF_NAME#v}.tgz" | awk '{print "pi=" $1}' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload
+        with:
+          name: linux-x64
+          path: dist/*.t*gz
+          if-no-files-found: error
+          retention-days: 30
+
+  macos:
+    needs: release-notes
+    runs-on: macos-15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.digest.outputs.macos }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -47,18 +104,22 @@ jobs:
       - run: mise run check
       - run: mise run test
       - run: mise run release:stage
-      - if: matrix.platform == 'linux-x64'
-        run: mise run release:pi
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
-          subject-path: dist/*.t*gz
+          subject-path: dist/*.tar.gz
+      - name: Record checked archive digest
+        id: digest
+        run: shasum -a 256 "dist/agent-pr-alerts-$GITHUB_REF_NAME-macos-arm64.tar.gz" | awk '{print "macos=" $1}' >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload
         with:
-          name: ${{ matrix.platform }}
-          path: dist/*.t*gz
+          name: macos-arm64
+          path: dist/*.tar.gz
           if-no-files-found: error
+          retention-days: 30
+
   publish:
-    needs: [release-notes, archives]
+    needs: [release-notes, linux, macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -68,14 +129,21 @@ jobs:
         with:
           persist-credentials: false
       - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: '*'
+          artifact-ids: ${{ needs.release-notes.outputs.artifact }},${{ needs.linux.outputs.artifact }},${{ needs.macos.outputs.artifact }}
           path: dist
           merge-multiple: true
       - run: mise run release:publish
         env:
           GH_TOKEN: ${{ github.token }}
+          NOTES_SHA256: ${{ needs.release-notes.outputs.digest }}
+          LINUX_SHA256: ${{ needs.linux.outputs.digest }}
+          MACOS_SHA256: ${{ needs.macos.outputs.digest }}
+          PI_SHA256: ${{ needs.linux.outputs.pi-digest }}
+
   install:
     needs: publish
     strategy:
@@ -90,9 +158,10 @@ jobs:
       - run: mise run release:verify-install
         env:
           GITHUB_TOKEN: ${{ github.token }}
+
   npm:
-    needs: install
-    if: github.ref_protected
+    needs: [release-notes, linux, install]
+    if: github.ref_protected && needs.release-notes.outputs.publish-pi == 'true'
     runs-on: ubuntu-24.04
     environment: npm-release
     permissions:
@@ -107,6 +176,9 @@ jobs:
           cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: linux-x64
+          artifact-ids: ${{ needs.linux.outputs.artifact }}
           path: dist
+          merge-multiple: true
       - run: mise run release:publish-npm
+        env:
+          PI_SHA256: ${{ needs.linux.outputs.pi-digest }}

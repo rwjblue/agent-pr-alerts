@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import extension from "../packages/pi/index.ts";
-import { createdTarget } from "../packages/pi/recognize.ts";
+import sourceExtension from "../packages/pi/index.ts";
+import { createdTarget, isCommitTarget } from "../packages/pi/recognize.ts";
 import { parseDelivery } from "../packages/pi/client.ts";
 import { check, comment, epoch, eventually, fixture } from "./github-fixture.ts";
 
@@ -12,11 +13,16 @@ const prUrl = "https://github.com/acme/demo/pull/1";
 const issueUrl = "https://github.com/acme/demo/issues/2";
 const sha = "abcd".repeat(10);
 const commitUrl = `https://github.com/acme/demo/commit/${sha}`;
+const entry = process.env.AGENT_PR_ALERTS_PI_ENTRY;
+const extension: typeof sourceExtension = entry ? (await import(pathToFileURL(entry).href)).default : sourceExtension;
 
 test("recognizes only an unambiguous direct successful create candidate", () => {
   assert.equal(createdTarget("gh pr create --title 'docs; examples' --body 'math $x'", `Creating pull request\n${prUrl}\n`), prUrl);
   assert.equal(createdTarget("gh issue create --title 'Title'", issueUrl), issueUrl);
   assert.equal(createdTarget("gh pr create", commitUrl), undefined);
+  assert.ok(isCommitTarget(`${commitUrl}/?source=example`));
+  assert.ok(isCommitTarget(`acme/demo@${sha}`));
+  assert.ok(!isCommitTarget(prUrl));
   assert.equal(createdTarget("gh pr create", `${prUrl}\n${commitUrl}`), prUrl);
   const commit = { version: 1, target_url: commitUrl, id: 1, consumer: "pi:a", kind: "check_failed" };
   assert.equal(parseDelivery(commit, "pi:a")?.target_url, commitUrl);
@@ -78,6 +84,25 @@ function useFixtureEnv(t: TestContext, f: Awaited<ReturnType<typeof fixture>>) {
     t.after(() => { if (prior === undefined) delete process.env[name]; else process.env[name] = prior; });
   }
 }
+
+// This is the shared contract, independent of whether this package can wake or show a badge.
+test("Pi can register, read, and acknowledge a numbered watch", { timeout: 35_000 }, async t => {
+  const f = await fixture(t);
+  useFixtureEnv(t, f);
+  const chat = harness(f.dir, "compat");
+  chat.save();
+  chat.emit("session_start");
+  t.after(() => { chat.emit("session_shutdown"); });
+
+  await chat.command(`watch ${prUrl}`);
+  const ready = await eventually(f.status, s => s.active_watches === 1 && s.coverage[0]?.last_ok_at === epoch);
+  f.target(1).checks = [check(1, "FAILURE", epoch + 1)];
+  await f.time(ready.coverage[0].next_poll_at);
+  const [event] = await eventually(() => f.inbox("pi:compat"), rows => rows.length === 1);
+  assert.match((await chat.tool("agent_pr_inbox", {})).content[0].text, /check_failed/);
+  await chat.command(`ack ${event.id}`);
+  assert.deepEqual(await f.inbox("pi:compat"), []);
+});
 
 test("Pi scopes to the saved chat; opts in to create, resumes backlog, and does not inherit a fork", { timeout: 35_000 }, async t => {
   const f = await fixture(t);
@@ -188,6 +213,8 @@ test("Pi registers a commit or landing SHA, shows commit alerts, and doesn't inf
   assert(chat.notices.some(n => n.includes(commitUrl)));
   const tool = await chat.tool("agent_pr_watch", { target: prUrl, merge_commit: true });
   assert.equal(JSON.parse(tool.content[0].text).target.sha, sha);
+  await chat.command(`watch ${commitUrl}/?source=example`);
+  assert(chat.notices.at(-1)?.includes(commitUrl));
   await chat.command(`watch acme/demo@${sha}`);
   const ready = await eventually(f.status, s => s.active_watches === 1 && s.coverage[0]?.last_ok_at === epoch);
   await chat.command("list");
@@ -201,4 +228,29 @@ test("Pi registers a commit or landing SHA, shows commit alerts, and doesn't inf
   assert.match(chat.confirmations[0], /check failed/);
   assert.deepEqual(await f.inbox("pi:commit"), []);
   assert.equal(chat.stats.get("agent-pr-alerts"), undefined);
+
+  const next = await eventually(f.status, s => s.coverage[0]?.last_ok_at === at);
+  commit.checks = [check(1, "SUCCESS", at + 1)];
+  await f.time(next.coverage[0].next_poll_at);
+  await eventually(() => f.inbox("pi:commit"), rows => rows.some(row => row.kind === "check_recovered"));
+  assert.match((await chat.tool("agent_pr_inbox", {})).content[0].text, /check_recovered/);
+  await chat.command("inbox");
+  assert.match(chat.confirmations.at(-1)!, /check recovered/);
+  assert.deepEqual(await f.inbox("pi:commit"), []);
+});
+
+test("Pi explains an older CLI when registering a commit watch", {
+  skip: process.env.AGENT_PR_ALERTS_TEST_OLDER_CLI !== "1", timeout: 35_000,
+}, async t => {
+  const f = await fixture(t);
+  useFixtureEnv(t, f);
+  const chat = harness(f.dir, "older");
+  chat.save();
+  chat.emit("session_start");
+  t.after(() => { chat.emit("session_shutdown"); });
+  for (const input of [`watch ${commitUrl}`, `watch ${prUrl} --merge-commit`]) {
+    await chat.command(input);
+    assert.match(chat.notices.at(-1) ?? "", /Commit watches need agent-pr-alerts .*Update the CLI/);
+  }
+  assert.deepEqual(await f.json<unknown[]>("watch", "list", "--consumer", "pi:older"), []);
 });

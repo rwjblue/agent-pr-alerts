@@ -1,29 +1,30 @@
 #!/usr/bin/env -S node --experimental-strip-types
 //[MISE] description="Pack the Pi workspace and smoke-test the tarball in Pi"
 //[MISE] depends=["setup"]
+//[USAGE] flag "--behavior" help="Also run integration tests against the already built debug CLI"
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { command } from "../../../scripts/command.ts";
+import { installPi, runPiFixtures } from "../../../scripts/pi-fixtures.ts";
+import { piChangelog, stagedNames } from "../../../scripts/release.ts";
 
 const { version } = JSON.parse(readFileSync("packages/pi/package.json", "utf8"));
 if (process.env.GITHUB_REF_TYPE === "tag" && process.env.GITHUB_REF_NAME !== `v${version}`) {
   throw new Error("Release ref does not match the Pi package version");
 }
 const dist = resolve("dist");
-const tarball = join(dist, `rwjblue-pi-agent-pr-alerts-${version}.tgz`);
+const tarball = join(dist, stagedNames(version).pi);
 mkdirSync(dist, { recursive: true });
 command("npm", ["pack", "--workspace", "packages/pi", "--pack-destination", dist]);
 
 const scratch = mkdtempSync(join(tmpdir(), "agent-pr-alerts-pi-"));
 try {
-  // As with Pi's managed npm installs, the host supplies the peer dependencies.
-  command("npm", ["install", "--offline", "--legacy-peer-deps", "--ignore-scripts", "--no-audit", "--no-fund", tarball], scratch);
-  const installed = realpathSync(join(scratch, "node_modules/@rwjblue/pi-agent-pr-alerts"));
+  const installed = installPi(tarball, scratch);
   const { pi } = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
-  if (readFileSync(join(installed, pi.changelogPath), "utf8") !== readFileSync("CHANGELOG.md", "utf8")) {
+  if (readFileSync(join(installed, pi.changelogPath), "utf8") !== readFileSync(piChangelog, "utf8")) {
     throw new Error("Packed Pi changelog does not match the release changelog");
   }
   const output = execFileSync(process.execPath, [
@@ -45,6 +46,9 @@ try {
     }
   }
   console.log("Pi loaded the extension and skill from the installed tarball");
+  if (process.env.usage_behavior === "true") {
+    runPiFixtures(installed, resolve(process.env.CARGO_TARGET_DIR ?? "target", "debug", "agent-pr-alerts"), "all");
+  }
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

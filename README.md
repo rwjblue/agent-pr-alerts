@@ -64,7 +64,10 @@ backlog. A new chat or fork has a separate inbox.
 
 To watch an already-merged PR's landing commit from Pi, use
 `/agent-pr-alerts watch https://github.com/OWNER/REPO/pull/42 --merge-commit`.
-A commit URL or `OWNER/REPO@FULL_SHA` also works without that flag.
+A commit URL or `OWNER/REPO@FULL_SHA` also works without that flag. Commit watches
+need a Pi package that supports them and CLI 0.1.3 or later. GitHub Releases
+always include the Pi tarball, but a version only appears on npm when selected
+for npm publication. The CLI and installed npm package versions need not match.
 
 ## Other coding agents
 

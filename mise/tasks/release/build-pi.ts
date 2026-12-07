@@ -11,4 +11,4 @@ const out = resolve(root, "packages/pi/dist");
 rmSync(out, { recursive: true, force: true });
 command("npm", ["exec", "--offline", "--", "tsc", "-p", "tsconfig.pack.json", "--outDir", out], root);
 cpSync(resolve(root, "skills"), resolve(out, "skills"), { recursive: true });
-cpSync(resolve(root, "CHANGELOG.md"), resolve(out, "CHANGELOG.md"));
+cpSync(resolve(root, "packages/pi/CHANGELOG.md"), resolve(out, "CHANGELOG.md"));

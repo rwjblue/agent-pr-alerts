@@ -1,8 +1,8 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { closeSync, existsSync, openSync, unlinkSync } from "node:fs";
-import { clean, cli, parseDelivery, type Counts, type Delivery } from "./client.ts";
-import { createdTarget } from "./recognize.ts";
+import { clean, cli, parseDelivery, requireCommitWatchCli, type Counts, type Delivery } from "./client.ts";
+import { createdTarget, isCommitTarget } from "./recognize.ts";
 
 const key = "agent-pr-alerts";
 const autoKey = `${key}:auto-watch`;
@@ -163,6 +163,10 @@ export default function agentPrAlerts(pi: ExtensionAPI) {
     const args = ["watch", "add", "--json"];
     if (options.ttl) args.push("--ttl", options.ttl);
     if (options.until) args.push("--until", options.until);
+    if (options.merge_commit || isCommitTarget(target)) {
+      await requireCommitWatchCli(b.abort.signal);
+      args.push("--events", "ci");
+    }
     if (options.merge_commit) args.push("--merge-commit");
     const result = await call<Watch>(b, ...args, "--", target);
     if (live(b)) {

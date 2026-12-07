@@ -1,71 +1,76 @@
 # Release Agent PR Alerts
 
-Push a protected version tag to publish. That tag is the release approval.
-The workflow checks the tag, generates release notes from the changelog, and
-builds and attests native archives for macOS arm64 and Linux x64 plus a Pi
-tarball. The GitHub release contains those archives and their checksums. After
-both native install checks pass, the npm job publishes the same Pi tarball
-using Trusted Publishing. It does not rebuild the package.
+A protected version tag approves a **complete GitHub Release**: native archives
+for macOS arm64 and Linux x64, the Pi tarball, and their checksums. The workflow
+builds, tests, and attests every archive. Every tag updates GitHub's native
+install, even when only Pi changed.
 
-The Pi workspace’s `prepack` hook runs `mise run release:build-pi` to compile
-the extension and bundle the skill and changelog. This only runs when a
-maintainer packs or publishes from a checkout, not when users install it.
-Run `mise run release:pi` to pack and smoke-test it. After preparing a new
-version, use `mise exec -- npm publish --workspace packages/pi --dry-run` to
-preview a workspace publish without uploading.
+External publication is separate. If the preparation PR selects `--publish pi`,
+the npm job publishes the **same** Pi tarball after both public native install
+checks pass. Otherwise the tarball is only on GitHub and npm stays at its last
+published version. GitHub bundle versions may be skipped on npm; a tag is not
+proof that its version exists in the registry.
 
 ## Prepare a release
 
-Add noteworthy changes to **Unreleased** in the [changelog](CHANGELOG.md).
-Write for people who use the CLI, Pi extension, or portable skill. Start
-each bullet with what they can do now, what behaves differently, or what no
-longer goes wrong. If upgrading requires action, say who is affected and what
-to do in the same bullet. Skip internal changes with no user-visible effect.
+Add user-facing notes to **Unreleased** in the [GitHub changelog](CHANGELOG.md).
+Record Pi changes in the [Pi changelog](packages/pi/CHANGELOG.md) as well, so
+users updating from npm see changes across skipped versions. Don't add a Pi
+note for a CLI-only fix or present a source preview as a marketplace launch.
 
-Use the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) headings
-Added, Changed, Deprecated, Removed, Fixed, and Security; omit empty headings.
-End each bullet with a full Markdown link to the PR once it has a number, so
-the link works outside GitHub too. CI checks for that link.
+Use the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) headings and link
+each bullet to its full GitHub PR URL. Explain what users can do or what was
+fixed. Skip internal changes.
 
-```markdown
-- Check what's new in the release notes before upgrading. ([#123](https://github.com/example/repo/pull/123))
-```
-
-1. From a clean checkout, run `mise install` and
-   `mise run release:prepare X.Y.Z`. This moves Unreleased into a dated
-   entry, updates the compare links, and bumps the Rust CLI and Pi package
-   versions and lockfiles. Use a stable SemVer version. Review the wording
-   and change the date if the release shifts to another day.
-2. Open a PR for the changelog and version bump. Merge it after CI passes.
-3. Fetch and confirm `main@origin` is the merged release commit, then push
-   **just that tag** when ready to publish:
+1. From a clean checkout, run `mise install` and prepare the full GitHub bundle:
 
    ```sh
-   jj tag set --revision main@origin vX.Y.Z
+   mise run release:prepare X.Y.Z
+   ```
+
+   If Pi has changes worth shipping **since the last npm release**, use
+   `mise run release:prepare X.Y.Z --publish pi` instead. The command advances
+   both bundle versions/lockfiles, promotes the notes, and records the
+   external publish choice in `release.json`. It does not tag or publish.
+   A CLI-only changelog change or a new bundle version isn't by itself a
+   reason to publish Pi.
+2. Run `mise run release:check` and review the inventory, notes, and publish
+   selection in the prep PR. Merge it after CI passes. The Pi package's
+   `prepack` hook compiles the extension and bundles the skill and Pi
+   changelog; users don't run this hook on install. Run `mise run release:pi`
+   for a clean package load smoke. After `mise run test`, you can use
+   `mise run release:pi --behavior` and `mise run release:pi-compat` for
+   fixture-backed checks of the packed extension. The latter reads
+   published npm/GitHub metadata and needs the historical CLI tags locally.
+3. Identify the **exact reviewed, merged preparation commit** on `main`. When
+   separately approved to publish, push just its protected tag. Release one
+   tag at a time; wait for its workflow to finish before the next tag.
+
+   ```sh
+   jj tag set --revision <reviewed-merged-commit> vX.Y.Z
    jj git push --remote origin --tag vX.Y.Z
    ```
 
-4. Check the **Release** workflow, including the native install and npm jobs.
-   Confirm the GitHub release notes match the dated changelog entry. Test a
-   clean `pi install npm:@rwjblue/pi-agent-pr-alerts@X.Y.Z`.
+4. Check the full asset set and both native install jobs in **Release**. If
+   selected, verify the npm job and test
+   `pi install npm:@rwjblue/pi-agent-pr-alerts@X.Y.Z` in a clean profile. If
+   not selected, check that the npm job skipped and npm `latest` did not move.
 
-Don't move or delete a release tag if a job fails. Retry failed jobs on the
-same tag. The npm job accepts an existing version only if its registry
-integrity matches the checked tarball.
+## Recover a failed release
 
-## One-time npm setup
+Retry the failed jobs on the same tag with the original checked artifacts
+(retained for 30 days). Don't rebuild successful producers to recover a
+publisher. A matching public GitHub Release or npm version is a no-op. A
+matching partial GitHub draft can be finished by uploading only the original
+missing assets. Stop if files differ, the originals are gone, or an already
+public release is incomplete. Fix content or release selection in a newly
+reviewed version; never move a tag or overwrite public assets.
 
-The npm package was bootstrapped from the attested `v0.1.0` GitHub tarball.
-Keep `main` and release tags protected. The GitHub `npm-release` environment
-should allow only release tags (`v[0-9]*`), not branches.
+## npm Trusted Publishing
 
-When the first automated release is ready to tag, configure [npm Trusted
-Publishing](https://docs.npmjs.com/trusted-publishers/) for this package:
-
-```sh
-mise exec -- npm trust github @rwjblue/pi-agent-pr-alerts \
-  --repo rwjblue/agent-pr-alerts --file release.yml --env npm-release --allow-publish
-```
-
-The first successful OIDC publish must happen within two days of creating the
-trust configuration. No npm token is needed in GitHub Actions.
+Keep `main` and release tags protected. The `npm-release` environment allows
+only tags matching `v[0-9]*`, not branches. The existing [Trusted
+Publisher](https://docs.npmjs.com/trusted-publishers/) for
+`@rwjblue/pi-agent-pr-alerts` must match this repository, `release.yml`,
+`npm-release`, and allow direct publishing. No npm token is needed in CI.
+Don't rotate a working configuration for this release change.
