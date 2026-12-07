@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { isTargetUrl } from "./recognize.ts";
 
@@ -52,35 +52,3 @@ export function parseDelivery(value: unknown, consumer: string): Delivery | unde
     details: entry.details && typeof entry.details === "object" ? entry.details : {} };
 }
 
-export function follow(consumer: string, signal: AbortSignal, onEvent: (event: Delivery) => void, onExit: (clean: boolean) => void) {
-  const child = spawn(cliBinary(), ["events", "follow", "--consumer", consumer], {
-    cwd: "/", stdio: ["ignore", "pipe", "pipe"], signal,
-  });
-  child.stderr.resume();
-  let chunked = "";
-  let completed = false;
-  const finish = (ok: boolean) => {
-    if (completed) return;
-    completed = true;
-    onExit(ok);
-  };
-  child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (chunk: string) => {
-    if (signal.aborted || completed) return;
-    chunked += chunk;
-    let newline: number;
-    while ((newline = chunked.indexOf("\n")) !== -1) {
-      const line = chunked.slice(0, newline);
-      chunked = chunked.slice(newline + 1);
-      if (line.length > 64_000) continue;
-      try {
-        const value = parseDelivery(JSON.parse(line), consumer);
-        if (value) onEvent(value);
-      } catch { /* Malformed or unsupported record: never render it. */ }
-    }
-    if (chunked.length > 64_000) child.kill();
-  });
-  child.once("error", () => finish(signal.aborted));
-  child.once("close", code => finish(signal.aborted || code === 0));
-  return child;
-}

@@ -39,12 +39,16 @@ function harness(dir: string, id: string, entries: unknown[] = []) {
   const commands = new Map<string, { handler: (input: string, ctx: unknown) => Promise<void> }>();
   const tools = new Map<string, { execute: (...args: any[]) => Promise<{ content: Array<{ text: string }> }> }>();
   const notices: string[] = [];
+  const turns: Array<{ message: { customType: string; content: string }; options: unknown }> = [];
+  let editor = "";
   const pickers: { title: string; items: string[] }[] = [];
   const confirmations: string[] = [];
   const stats = new Map<string, string | undefined>();
-  const ctx = { mode: "tui", cwd: "/acme/shared", sessionManager: {
+  const ctx = { mode: "tui", cwd: "/acme/shared", model: {}, isIdle: () => true,
+    hasPendingMessages: () => false, sessionManager: {
     getSessionId: () => id, getSessionFile: () => file, getEntries: () => entries,
   }, ui: {
+    getEditorText: () => editor,
     setStatus: (key: string, value: string | undefined) => { stats.set(key, value); },
     notify: (notice: string) => { notices.push(notice); },
     select: async (title: string, items: string[]) => {
@@ -57,8 +61,9 @@ function harness(dir: string, id: string, entries: unknown[] = []) {
     registerCommand: (key: string, command: unknown) => commands.set(key, command as never),
     registerTool: (tool: { name: string }) => tools.set(tool.name, tool as never),
     appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
+    sendMessage: (message: typeof turns[number]["message"], options: unknown) => turns.push({ message, options }),
   } as unknown as ExtensionAPI);
-  return { entries, notices, stats, pickers, confirmations, save: () => { if (!existsSync(file)) writeFileSync(file, ""); },
+  return { entries, notices, stats, pickers, confirmations, turns, setEditor: (value: string) => { editor = value; }, save: () => { if (!existsSync(file)) writeFileSync(file, ""); },
     emit: (name: string, value = {}) => callbacks.get(name)!(value, ctx),
     command: (input: string) => commands.get("agent-pr-alerts")!.handler(input, ctx),
     tool: (name: string, args: unknown) => tools.get(name)!.execute("call", args, undefined, undefined, ctx),
@@ -79,7 +84,8 @@ test("Pi scopes to the saved chat; opts in to create, resumes backlog, and does 
   useFixtureEnv(t, f);
   const a = harness(f.dir, "a");
   const b = harness(f.dir, "b");
-  t.after(() => { a.emit("session_shutdown"); b.emit("session_shutdown"); });
+  const second = harness(f.dir, "a");
+  t.after(() => { a.emit("session_shutdown"); b.emit("session_shutdown"); second.emit("session_shutdown"); });
   a.emit("session_start");
   b.emit("session_start");
   await a.command(`watch ${prUrl}`);
@@ -99,16 +105,28 @@ test("Pi scopes to the saved chat; opts in to create, resumes backlog, and does 
   const ready = await eventually(f.status, s => s.active_watches === 2 && s.coverage.every(row => row.last_ok_at === epoch));
   assert.deepEqual(await f.json<unknown[]>("watch", "list", "--consumer", "pi:b"), []);
   const at = Math.max(...ready.coverage.map(row => row.next_poll_at));
+  await eventually(() => existsSync(join(f.dir, "a.jsonl.agent-pr-alerts-wake")), Boolean);
+  second.emit("session_start");
+  a.setEditor("operator typing");
+  a.emit("ui_prompt_start");
   f.target(1).checks = [check(1, "FAILURE", epoch + 1)];
   f.target(2).timeline = [comment(2, epoch + 2)];
   await f.time(at);
-  // Notice only: no API allowing model runs or synthetic messages was given to the extension.
   await eventually(() => a.stats.get("agent-pr-alerts"), state => state === "PR alerts: 2 unread");
-  assert.equal(b.notices.length, 0);
-  assert(a.notices.some(notice => notice.includes("2 GitHub updates")));
-  assert.equal(a.emit("before_agent_start", { messageType: "custom" }), undefined);
-  assert.match(JSON.stringify(a.emit("before_agent_start", { messageType: "user" })), /2 unread/);
-  assert.equal(a.emit("before_agent_start", { messageType: "user" }), undefined);
+  a.setEditor("");
+  assert.equal(a.turns.length, 0);
+  a.emit("ui_prompt_end");
+  const [turn] = await eventually(() => a.turns, rows => rows.length === 1);
+  assert.deepEqual(turn.options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.match(turn.message.content, /agent_pr_inbox.*operator’s existing instructions.*normal tool permissions/);
+  assert.doesNotMatch(turn.message.content, /do not call tools|acme|ask if/i);
+  const systemPromptOptions = { selectedTools: ["bash"] };
+  a.emit("before_agent_start", { messageType: "custom", message: turn.message, systemPromptOptions });
+  assert.deepEqual(systemPromptOptions.selectedTools, ["bash"]);
+  assert.equal((await f.inbox("pi:a")).length, 2);
+  assert.equal(b.turns.length, 0);
+  assert.equal(second.turns.length, 0);
+  second.emit("session_shutdown");
   const inbox = await a.tool("agent_pr_inbox", {});
   assert.match(inbox.content[0].text, /check_failed/);
   assert.match(inbox.content[0].text, /comment_created/);
@@ -128,9 +146,27 @@ test("Pi scopes to the saved chat; opts in to create, resumes backlog, and does 
   await fork.command("auto status");
   assert(resume.notices.some(n => n.includes("Auto-watch on")));
   assert(fork.notices.some(n => n.includes("Auto-watch off")));
-  await eventually(() => resume.notices, notices => notices.some(n => n.includes("new comment")));
+  await eventually(() => resume.stats.get("agent-pr-alerts"), state => state === "PR alerts: 1 unread");
+  assert.equal(resume.turns.length, 0, "resume doesn't wake for unread backlog");
   assert.equal(fork.stats.get("agent-pr-alerts"), undefined);
   assert.equal(b.stats.get("agent-pr-alerts"), undefined);
+
+  await f.cli("service", "stop");
+  await eventually(() => resume.stats.get("agent-pr-alerts"), state => state === "PR alerts: 1 unread · polling paused");
+  resume.emit("session_shutdown");
+  resume.emit("session_start");
+  await eventually(() => resume.stats.get("agent-pr-alerts"), state => state === "PR alerts: 1 unread · polling paused");
+  assert.equal(fork.stats.get("agent-pr-alerts"), undefined);
+  await f.waitForStop(true);
+
+  await f.cli("service", "start");
+  await f.cli("watch", "remove", prUrl, "--consumer", "pi:a");
+  await f.cli("watch", "remove", issueUrl, "--consumer", "pi:a");
+  await f.waitForStop();
+  resume.emit("session_shutdown");
+  resume.emit("session_start");
+  await eventually(() => resume.stats.get("agent-pr-alerts"), state => state === "PR alerts: 1 unread");
+  assert.equal((await f.status()).running, false, "displaying retained backlog does not revive the service");
 });
 
 test("Pi registers a commit or landing SHA, shows commit alerts, and doesn't infer a watch from merge or push", { timeout: 35_000 }, async t => {
@@ -159,7 +195,8 @@ test("Pi registers a commit or landing SHA, shows commit alerts, and doesn't inf
   const at = ready.coverage[0].next_poll_at;
   commit.checks = [check(1, "FAILURE", at - 1)];
   await f.time(at);
-  await eventually(() => chat.notices, rows => rows.some(n => n.includes("acme/demo@abcdabcdabcd: check failed")));
+  await eventually(() => chat.turns, rows => rows.length === 1);
+  assert.match((await chat.tool("agent_pr_inbox", {})).content[0].text, /check_failed/);
   await chat.command("inbox");
   assert.match(chat.confirmations[0], /check failed/);
   assert.deepEqual(await f.inbox("pi:commit"), []);
