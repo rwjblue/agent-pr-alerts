@@ -74,30 +74,90 @@ pub enum Resource {
     Issue,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct CommitSha(String);
+
+impl CommitSha {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for CommitSha {
+    type Err = anyhow::Error;
+
+    fn from_str(input: &str) -> Result<Self> {
+        ensure!(
+            input.len() == 40 && input.bytes().all(|b| b.is_ascii_hexdigit()),
+            "expected a full 40-character commit SHA"
+        );
+        Ok(Self(input.to_ascii_lowercase()))
+    }
+}
+
+impl TryFrom<String> for CommitSha {
+    type Error = anyhow::Error;
+
+    fn try_from(input: String) -> Result<Self> {
+        input.parse()
+    }
+}
+
+impl From<CommitSha> for String {
+    fn from(sha: CommitSha) -> Self {
+        sha.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selection {
+    Numbered { number: u32, kind: Option<Resource> },
+    Commit(CommitSha),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selector {
     pub owner: String,
     pub repo: String,
-    pub number: u32,
-    pub kind: Option<Resource>,
+    pub selection: Selection,
 }
 
 impl Selector {
     pub fn key(&self) -> String {
-        format!(
-            "{}/{}#{}",
+        let repo = format!(
+            "{}/{}",
             self.owner.to_ascii_lowercase(),
-            self.repo.to_ascii_lowercase(),
-            self.number
-        )
+            self.repo.to_ascii_lowercase()
+        );
+        match &self.selection {
+            Selection::Numbered { number, .. } => format!("{repo}#{number}"),
+            Selection::Commit(sha) => format!("{repo}@{}", sha.as_str()),
+        }
     }
+}
+
+pub(crate) fn validate_repository(owner: &str, repo: &str) -> Result<()> {
+    let valid = |s: &str, extra: &[u8]| {
+        !s.is_empty()
+            && s.len() <= 100
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
+    };
+    ensure!(
+        valid(owner, b"-") && valid(repo, b"-_."),
+        "invalid GitHub owner or repository"
+    );
+    Ok(())
 }
 
 impl FromStr for Selector {
     type Err = anyhow::Error;
 
     fn from_str(input: &str) -> Result<Self> {
-        let (owner, repo, number, kind) = if input.starts_with("https://") {
+        let (owner, repo, value, section) = if input.starts_with("https://") {
             let url = reqwest::Url::parse(input)?;
             ensure!(
                 url.host_str() == Some("github.com")
@@ -107,55 +167,71 @@ impl FromStr for Selector {
                 "expected a github.com URL"
             );
             let parts: Vec<_> = url.path().trim_matches('/').split('/').collect();
-            ensure!(parts.len() == 4, "expected a GitHub PR or issue URL");
-            let kind = match parts[2] {
-                "pull" => Resource::Pull,
-                "issues" => Resource::Issue,
-                _ => bail!("expected a GitHub PR or issue URL"),
-            };
+            ensure!(
+                parts.len() == 4,
+                "expected a GitHub PR, issue, or commit URL"
+            );
             (
                 parts[0].to_owned(),
                 parts[1].to_owned(),
                 parts[3].to_owned(),
-                Some(kind),
+                Some(parts[2].to_owned()),
             )
         } else {
-            let (repo, n) = input
-                .rsplit_once('#')
-                .ok_or_else(|| anyhow::anyhow!("expected a GitHub URL or owner/repo#number"))?;
+            let (repo, value, section) = if let Some((repo, sha)) = input.rsplit_once('@') {
+                (repo, sha, Some("commit".to_owned()))
+            } else if let Some((repo, number)) = input.rsplit_once('#') {
+                (repo, number, None)
+            } else {
+                bail!("expected a GitHub URL, owner/repo#number, or owner/repo@SHA");
+            };
             let (owner, repo) = repo
                 .split_once('/')
-                .ok_or_else(|| anyhow::anyhow!("expected owner/repo#number"))?;
-            (owner.to_owned(), repo.to_owned(), n.to_owned(), None)
+                .ok_or_else(|| anyhow::anyhow!("expected owner/repo#number or owner/repo@SHA"))?;
+            (owner.to_owned(), repo.to_owned(), value.to_owned(), section)
         };
-        let valid = |s: &str, extra: &[u8]| {
-            !s.is_empty()
-                && s.len() <= 100
-                && s != "."
-                && s != ".."
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
+        validate_repository(&owner, &repo)?;
+        let selection = if section.as_deref() == Some("commit") {
+            Selection::Commit(value.parse()?)
+        } else {
+            let kind = match section.as_deref() {
+                Some("pull") => Some(Resource::Pull),
+                Some("issues") => Some(Resource::Issue),
+                None => None,
+                _ => bail!("expected a GitHub PR, issue, or commit URL"),
+            };
+            ensure!(
+                !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
+                "invalid PR or issue number"
+            );
+            let number = value.parse()?;
+            ensure!(
+                number > 0 && number <= i32::MAX as u32,
+                "invalid PR or issue number"
+            );
+            Selection::Numbered { number, kind }
         };
-        ensure!(
-            valid(&owner, b"-") && valid(&repo, b"-_."),
-            "invalid GitHub owner or repository"
-        );
-        ensure!(
-            !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()),
-            "invalid PR or issue number"
-        );
-        let number = number.parse()?;
-        ensure!(
-            number > 0 && number <= i32::MAX as u32,
-            "invalid PR or issue number"
-        );
         Ok(Self {
             owner,
             repo,
-            number,
-            kind,
+            selection,
         })
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TargetKind {
+    Pull {
+        number: u32,
+    },
+    Issue {
+        number: u32,
+    },
+    Commit {
+        sha: CommitSha,
+        repository_id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,30 +239,48 @@ pub struct Target {
     pub id: String,
     pub owner: String,
     pub repo: String,
-    pub number: u32,
-    pub kind: Resource,
+    #[serde(flatten)]
+    pub kind: TargetKind,
 }
 
 impl Target {
+    pub fn is_pull(&self) -> bool {
+        matches!(self.kind, TargetKind::Pull { .. })
+    }
+
+    pub fn commit_sha(&self) -> Option<&str> {
+        match &self.kind {
+            TargetKind::Commit { sha, .. } => Some(sha.as_str()),
+            _ => None,
+        }
+    }
+
     pub fn selector(&self) -> Selector {
+        let selection = match &self.kind {
+            TargetKind::Pull { number } => Selection::Numbered {
+                number: *number,
+                kind: Some(Resource::Pull),
+            },
+            TargetKind::Issue { number } => Selection::Numbered {
+                number: *number,
+                kind: Some(Resource::Issue),
+            },
+            TargetKind::Commit { sha, .. } => Selection::Commit(sha.clone()),
+        };
         Selector {
             owner: self.owner.clone(),
             repo: self.repo.clone(),
-            number: self.number,
-            kind: Some(self.kind),
+            selection,
         }
     }
 
     pub fn url(&self) -> String {
-        let section = if self.kind == Resource::Pull {
-            "pull"
-        } else {
-            "issues"
+        let path = match &self.kind {
+            TargetKind::Pull { number } => format!("pull/{number}"),
+            TargetKind::Issue { number } => format!("issues/{number}"),
+            TargetKind::Commit { sha, .. } => format!("commit/{}", sha.as_str()),
         };
-        format!(
-            "https://github.com/{}/{}/{section}/{}",
-            self.owner, self.repo, self.number
-        )
+        format!("https://github.com/{}/{}/{path}", self.owner, self.repo)
     }
 }
 
@@ -419,6 +513,13 @@ impl PollState {
         }
     }
 
+    pub fn failing_checks(&self) -> impl Iterator<Item = &str> {
+        self.checks
+            .values()
+            .filter(|c| c.outcome == Outcome::Failed)
+            .map(|c| c.name.as_str())
+    }
+
     pub fn cadence(&self, at: i64) -> i64 {
         let quiet = at - self.last_change;
         if quiet < 180
@@ -453,7 +554,13 @@ mod tests {
             .parse()
             .unwrap();
         assert_eq!(a.key(), "org/thing#42");
-        assert_eq!(a.kind, Some(Resource::Pull));
+        assert_eq!(
+            a.selection,
+            Selection::Numbered {
+                number: 42,
+                kind: Some(Resource::Pull)
+            }
+        );
         assert!(
             "https://github.com@example.com/x/y/pull/42"
                 .parse::<Selector>()
@@ -467,5 +574,32 @@ mod tests {
         assert!("org/thing#0".parse::<Selector>().is_err());
         assert_eq!(ttl("7d").unwrap(), MAX_TTL);
         assert!(ttl("8d").is_err());
+    }
+
+    #[test]
+    fn exact_commit_selectors_and_numbered_json_compatibility() {
+        let sha = "aBcD".repeat(10);
+        let url: Selector = format!("https://github.com/Org/Thing/commit/{sha}#diff-1")
+            .parse()
+            .unwrap();
+        let short: Selector = format!("org/thing@{sha}").parse().unwrap();
+        assert_eq!(url.key(), short.key());
+        assert_eq!(
+            short.key(),
+            format!("org/thing@{}", sha.to_ascii_lowercase())
+        );
+        for invalid in [
+            "org/thing@main",
+            "org/thing@deadbee",
+            "https://github.com/o/r/commit/HEAD",
+            &sha,
+        ] {
+            assert!(invalid.parse::<Selector>().is_err(), "{invalid}");
+        }
+        for kind in ["pull", "issue"] {
+            let saved = serde_json::json!({"id":"old-id","kind":kind,"owner":"org","repo":"thing","number":42});
+            let target: Target = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(serde_json::to_value(target).unwrap(), saved);
+        }
     }
 }

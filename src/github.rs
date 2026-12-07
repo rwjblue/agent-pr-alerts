@@ -404,49 +404,214 @@ impl Github {
         Ok(id)
     }
 
-    pub async fn resolve(&mut self, selector: &Selector) -> Result<Target> {
+    pub async fn resolve(&mut self, selector: &Selector, merge_commit: bool) -> Result<Target> {
+        let (number, kind) = match &selector.selection {
+            Selection::Commit(sha) => {
+                ensure!(!merge_commit, "--merge-commit requires a pull request");
+                return self
+                    .resolve_commit(&selector.owner, &selector.repo, sha)
+                    .await;
+            }
+            Selection::Numbered { number, kind } => (*number, *kind),
+        };
+        ensure!(
+            !merge_commit || kind != Some(Resource::Issue),
+            "--merge-commit requires a pull request"
+        );
         let reply = self
             .gql(
-                r#"query Resolve($owner:String!,$repo:String!,$number:Int!) {
+                r#"query Resolve($owner:String!,$repo:String!,$number:Int!,$merge:Boolean!) {
             repository(owner:$owner,name:$repo) {
                 issueOrPullRequest(number:$number) {
                     __typename
                     ... on Issue { id number repository { name owner { login } } }
-                    ... on PullRequest { id number repository { name owner { login } } }
+                    ... on PullRequest {
+                        id number repository { name owner { login } }
+                        state @include(if:$merge)
+                        baseRepository @include(if:$merge) { name owner { login } }
+                        mergeCommit @include(if:$merge) { oid }
+                    }
                 }
             }
             rateLimit { cost }
         }"#,
-                json!({"owner":selector.owner,"repo":selector.repo,"number":selector.number}),
+                json!({"owner":selector.owner,"repo":selector.repo,"number":number,"merge":merge_commit}),
             )
             .await?;
-        let repo = &reply.data["repository"];
-        let node = reply.entry(&[json!("repository")], &repo["issueOrPullRequest"])?;
-        let kind = if node["__typename"] == "PullRequest" {
-            Resource::Pull
-        } else {
-            ensure!(node["__typename"] == "Issue", "unsupported GitHub resource");
-            Resource::Issue
-        };
+        let node = reply.entry(
+            &[json!("repository")],
+            &reply.data["repository"]["issueOrPullRequest"],
+        )?;
+        let pull = node["__typename"] == "PullRequest";
+        ensure!(
+            pull || node["__typename"] == "Issue",
+            "unsupported GitHub resource"
+        );
         // GitHub sometimes redirects /issues/N to the same numbered pull request.
         ensure!(
-            selector.kind != Some(Resource::Pull) || kind == Resource::Pull,
+            pull || kind != Some(Resource::Pull),
             "that number is an issue, not a pull request"
         );
+        if merge_commit {
+            ensure!(pull, "--merge-commit requires a pull request");
+            ensure!(
+                node["state"] == "MERGED",
+                "this pull request hasn't merged; retry after it merges or watch the PR without --merge-commit"
+            );
+            let sha = string(&node["mergeCommit"], "oid")
+                .context("GitHub has not exposed this PR's landing commit; try again or supply the exact commit URL")?
+                .parse()?;
+            let base = &node["baseRepository"];
+            let owner =
+                string(&base["owner"], "login").context("PR base repository unavailable")?;
+            let repo = string(base, "name").context("PR base repository unavailable")?;
+            validate_repository(&owner, &repo)?;
+            return self.resolve_commit(&owner, &repo, &sha).await;
+        }
         let canonical_repo = &node["repository"];
         let owner = string(&canonical_repo["owner"], "login")?;
         let repo = string(canonical_repo, "name")?;
+        validate_repository(&owner, &repo)?;
         let number = node["number"]
             .as_u64()
-            .context("GitHub returned no target number")?;
-        let canonical: Selector = format!("{owner}/{repo}#{number}").parse()?;
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (1..=i32::MAX as u32).contains(n))
+            .context("GitHub returned no valid target number")?;
         Ok(Target {
             id: string(&node, "id")?,
-            owner: canonical.owner,
-            repo: canonical.repo,
-            number: canonical.number,
-            kind,
+            owner,
+            repo,
+            kind: if pull {
+                TargetKind::Pull { number }
+            } else {
+                TargetKind::Issue { number }
+            },
         })
+    }
+
+    async fn resolve_commit(&mut self, owner: &str, repo: &str, sha: &CommitSha) -> Result<Target> {
+        let reply = self
+            .gql(
+                r#"query ResolveCommit($owner:String!,$repo:String!,$sha:GitObjectID!) {
+                repository(owner:$owner,name:$repo) {
+                    id name owner { login }
+                    object(oid:$sha) { ... on Commit { oid } }
+                }
+                rateLimit { cost }
+            }"#,
+                json!({"owner":owner,"repo":repo,"sha":sha}),
+            )
+            .await?;
+        let repository = reply.entry(&[json!("repository")], &reply.data["repository"])?;
+        ensure!(
+            repository["object"]["oid"].as_str() == Some(sha.as_str()),
+            "commit not found or inaccessible in {owner}/{repo}; check the repository and exact SHA"
+        );
+        let repository_id = string(&repository, "id")?;
+        let owner = string(&repository["owner"], "login")?;
+        let repo = string(&repository, "name")?;
+        validate_repository(&owner, &repo)?;
+        Ok(Target {
+            id: format!("commit:{repository_id}:{}", sha.as_str()),
+            owner,
+            repo,
+            kind: TargetKind::Commit {
+                sha: sha.clone(),
+                repository_id,
+            },
+        })
+    }
+
+    /// Resolve each rollup under its repository, including continuation pages. The
+    /// same SHA may be present in more than one repo (e.g. a fork and its upstream).
+    pub async fn commit_checks(
+        &mut self,
+        jobs: &[Job],
+        continuing: bool,
+    ) -> Result<Vec<Result<Option<CheckPage>>>> {
+        ensure!(
+            !jobs.is_empty() && jobs.len() <= if continuing { 4 } else { 20 },
+            "invalid commit batch size"
+        );
+        let mut decl = vec!["$size:Int!".to_owned()];
+        let mut query = String::new();
+        let mut vars = Map::new();
+        vars.insert("size".into(), json!(if continuing { 100 } else { 25 }));
+        for (i, job) in jobs.iter().enumerate() {
+            let TargetKind::Commit { sha, repository_id } = &job.target.kind else {
+                bail!("commit batch contains a numbered target");
+            };
+            decl.push(format!("$r{i}:ID!,$s{i}:GitObjectID!,$c{i}:String"));
+            vars.insert(format!("r{i}"), json!(repository_id));
+            vars.insert(format!("s{i}"), json!(sha));
+            vars.insert(
+                format!("c{i}"),
+                json!(if continuing {
+                    Some(
+                        &job.poll
+                            .check_scan
+                            .as_ref()
+                            .context("missing commit check cursor")?
+                            .cursor,
+                    )
+                } else {
+                    None
+                }),
+            );
+            query.push_str(&format!(
+                r#"
+                a{i}: node(id:$r{i}) {{ ... on Repository {{
+                    id object(oid:$s{i}) {{ ... on Commit {{
+                        id oid statusCheckRollup {{
+                            contexts(first:$size,after:$c{i}) {{
+                                {CHECK_COUNTS}
+                                pageInfo {{ hasNextPage endCursor }}
+                                nodes {{ {CHECK_FIELDS} }}
+                            }}
+                        }}
+                    }} }}
+                }} }}
+            "#
+            ));
+        }
+        let reply = self
+            .gql(
+                &format!(
+                    "query CommitChecks({}) {{ {query} rateLimit {{ cost }} }}",
+                    decl.join(",")
+                ),
+                Value::Object(vars),
+            )
+            .await?;
+        Ok(jobs
+            .iter()
+            .enumerate()
+            .map(|(i, job)| {
+                let key = format!("a{i}");
+                let repo = reply.entry(&[json!(key)], &reply.data[&key])?;
+                let TargetKind::Commit { sha, repository_id } = &job.target.kind else {
+                    bail!("expected a commit target");
+                };
+                ensure!(
+                    repo["id"].as_str() == Some(repository_id),
+                    "GitHub returned the wrong commit repository"
+                );
+                let commit = &repo["object"];
+                ensure!(
+                    commit["oid"].as_str() == Some(sha.as_str()),
+                    "GitHub commit missing, inaccessible or not the watched SHA"
+                );
+                let id = string(commit, "id")?;
+                let rollup = commit
+                    .get("statusCheckRollup")
+                    .context("GitHub response is missing the commit rollup field")?;
+                if rollup.is_null() {
+                    ensure!(!continuing, "commit rollup unavailable during pagination");
+                    return Ok(None);
+                }
+                Ok(Some(parse_checks(&id, &rollup["contexts"])?))
+            })
+            .collect())
     }
 
     pub async fn base(&mut self, jobs: &[Job]) -> Result<Vec<Result<Base>>> {
@@ -610,7 +775,7 @@ impl Github {
             "/repos/{}/{}/pulls/{}/comments?per_page=100&sort=updated&direction=asc&since={}",
             target.owner,
             target.repo,
-            target.number,
+            pull_number(target)?,
             iso(since.max(0))
         );
         let values = self.rest_pages(&path).await?;
@@ -641,7 +806,9 @@ impl Github {
     pub async fn review_audit(&mut self, target: &Target, since: i64) -> Result<Vec<Fact>> {
         let path = format!(
             "/repos/{}/{}/pulls/{}/reviews?per_page=100",
-            target.owner, target.repo, target.number
+            target.owner,
+            target.repo,
+            pull_number(target)?
         );
         Ok(self
             .rest_pages(&path)
@@ -731,6 +898,13 @@ fn string(object: &Value, key: &str) -> Result<String> {
         .map(str::to_owned)
         .ok_or_else(|| anyhow!("GitHub response is missing {key}"))
 }
+fn pull_number(target: &Target) -> Result<u32> {
+    match target.kind {
+        TargetKind::Pull { number } => Ok(number),
+        _ => bail!("pull request sweep requires a pull request"),
+    }
+}
+
 fn array<'a>(object: &'a Value, key: &str) -> Result<&'a Vec<Value>> {
     object[key]
         .as_array()

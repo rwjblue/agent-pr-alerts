@@ -1,7 +1,8 @@
-const githubUrl = /^https:\/\/github\.com\/[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+\/(pull|issues)\/[1-9][0-9]*$/;
+const numberedUrl = /^https:\/\/github\.com\/[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+\/(pull|issues)\/[1-9][0-9]*$/;
+const commitUrl = /^https:\/\/github\.com\/[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+\/commit\/[a-fA-F0-9]{40}$/;
 
 export function isTargetUrl(text: string): boolean {
-  return githubUrl.test(text);
+  return numberedUrl.test(text) || commitUrl.test(text);
 }
 
 // Observes a deliberately narrow subset of shell syntax. Never run or expand it.
@@ -21,8 +22,8 @@ export function createdTarget(command: string, stdout: string): string | undefin
     if (";&|<>()".includes(ch)) return;
   }
   if (quote || escape) return;
-  const links = stdout.split(/\r?\n/).map(line => line.trim()).filter(isTargetUrl);
+  const links = stdout.split(/\r?\n/).map(line => line.trim()).filter(line => numberedUrl.test(line));
   if (links.length !== 1) return;
-  return githubUrl.exec(links[0])?.[1] === (match[1] === "pr" ? "pull" : "issues")
+  return numberedUrl.exec(links[0])?.[1] === (match[1] === "pr" ? "pull" : "issues")
     ? links[0] : undefined;
 }

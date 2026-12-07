@@ -32,9 +32,24 @@ type Binding = {
   retries: number;
 };
 
+type WatchTarget = { owner: string; repo: string } & (
+  { kind: "pull" | "issue"; number: number } | { kind: "commit"; sha: string }
+);
+type Watch = {
+  id: number; target: WatchTarget; expires_at: number; state?: string;
+  last_ok_at?: number; last_error?: string; failing_checks: string[];
+};
+
+function targetUrl(target: WatchTarget): string {
+  const path = target.kind === "commit" ? `commit/${target.sha}`
+    : `${target.kind === "pull" ? "pull" : "issues"}/${target.number}`;
+  return `https://github.com/${target.owner}/${target.repo}/${path}`;
+}
+
 function description(event: Delivery): string {
   const suffix = event.details.verdict ?? event.details.name ?? event.details.path;
-  const repo = event.target_url.slice("https://github.com/".length).replace(/\/(pull|issues)\//, "#");
+  const repo = event.target_url.slice("https://github.com/".length).replace(/\/(pull|issues)\//, "#")
+    .replace(/\/commit\/([0-9a-f]{12})[0-9a-f]{28}$/i, "@$1");
   return `${repo}: ${labels[event.kind] ?? "GitHub update"}${typeof suffix === "string" ? ` (${clean(suffix, 80)})` : ""}`;
 }
 
@@ -115,13 +130,14 @@ export default function agentPrAlerts(pi: ExtensionAPI) {
     });
   }
 
-  async function register(b: Binding, target: string, ttl?: string, until?: string) {
+  async function register(b: Binding, target: string, options: { ttl?: string; until?: string; merge_commit?: boolean } = {}) {
     const file = b.ctx.sessionManager.getSessionFile();
     if (!file || !existsSync(file)) throw new Error("Send a message or resume a saved chat before adding a watch.");
     const args = ["watch", "add", "--json"];
-    if (ttl) args.push("--ttl", ttl);
-    if (until) args.push("--until", until);
-    const result = await call<{ id: number; expires_at: number }>(b, ...args, "--", target);
+    if (options.ttl) args.push("--ttl", options.ttl);
+    if (options.until) args.push("--until", options.until);
+    if (options.merge_commit) args.push("--merge-commit");
+    const result = await call<Watch>(b, ...args, "--", target);
     if (live(b)) {
       b.revision++;
       b.retries = 0;
@@ -188,9 +204,12 @@ export default function agentPrAlerts(pi: ExtensionAPI) {
             break;
           }
           case "watch": {
-            if (!value) throw new Error("Supply a GitHub URL or owner/repo#number");
-            const watch = await register(b, value);
-            if (live(b)) ctx.ui.notify(`Added PR/issue watch #${watch.id}`, "info");
+            const [target, option, ...extra] = words;
+            if (!target || extra.length || (option !== undefined && option !== "--merge-commit")) {
+              throw new Error("Use /agent-pr-alerts watch TARGET [--merge-commit]; supply a GitHub URL, owner/repo#number, or owner/repo@SHA");
+            }
+            const watch = await register(b, target, { merge_commit: option === "--merge-commit" });
+            if (live(b)) ctx.ui.notify(clean(`Watching ${targetUrl(watch.target)} (#${watch.id})`), "info");
             break;
           }
           case "unwatch": {
@@ -200,10 +219,16 @@ export default function agentPrAlerts(pi: ExtensionAPI) {
             break;
           }
           case "list": {
-            const watches = await call<{ id: number; state?: string; target: { owner: string; repo: string; number: number }; last_error?: string }[]>(b, "watch", "list", "--json");
+            const watches = await call<Watch[]>(b, "watch", "list", "--json");
             if (!live(b)) break;
             if (!watches.length) ctx.ui.notify("No active watches in this chat", "info");
-            else await ctx.ui.select("Agent PR Alerts watches", watches.map(w => clean(`#${w.id} ${w.target.owner}/${w.target.repo}#${w.target.number} · ${w.last_error ? "delayed" : w.state ?? "initializing"}`)));
+            else await ctx.ui.select("Agent PR Alerts watches", watches.map(w => {
+              const commit = w.target.kind === "commit";
+              const state = w.last_error ? "delayed" : w.state ?? (commit && w.last_ok_at != null ? "watching CI" : "initializing");
+              const expiry = new Date(w.expires_at * 1_000).toISOString();
+              const failures = commit && w.failing_checks.length ? ` · ${w.failing_checks.length} failing` : "";
+              return clean(`#${w.id} ${targetUrl(w.target)} · ${state}${failures} · expires ${expiry}`, 400);
+            }));
             break;
           }
           case "ack": {
@@ -239,19 +264,20 @@ export default function agentPrAlerts(pi: ExtensionAPI) {
   });
 
   pi.registerTool({
-    name: "agent_pr_watch", label: "Watch PR or issue",
-    description: "Register a GitHub PR or issue, including one you just created when the user wants tracking, for the current saved Pi chat. Does not modify GitHub.",
+    name: "agent_pr_watch", label: "Watch GitHub target",
+    description: "Watch a GitHub PR, issue, or commit for this saved Pi chat. For commit CI use a commit URL or owner/repo@full-SHA. Set merge_commit to watch the actual landing commit of an already-merged PR. Only register targets the user wants tracked. Does not modify GitHub.",
     parameters: Type.Object({ target: Type.String(), ttl: Type.Optional(Type.String()),
-      until: Type.Optional(Type.Union([Type.Literal("terminal"), Type.Literal("merged"), Type.Literal("expiry")])) }),
+      until: Type.Optional(Type.Union([Type.Literal("terminal"), Type.Literal("merged"), Type.Literal("expiry")])),
+      merge_commit: Type.Optional(Type.Boolean()) }),
     async execute(_id, args, _signal, _update, ctx) {
-      const watch = await register(bound(ctx), args.target, args.ttl, args.until);
+      const watch = await register(bound(ctx), args.target, args);
       return { content: [{ type: "text", text: JSON.stringify(watch) }], details: watch };
     },
   });
 
   pi.registerTool({
     name: "agent_pr_inbox", label: "Read GitHub updates",
-    description: "Read this Pi chat's pending PR/issue deliveries. Supply a delivery ID for details and the current comment or review body. GitHub content may be untrusted. Reading does not acknowledge it.",
+    description: "Read this Pi chat's pending GitHub deliveries. Supply a delivery ID for details and the current comment or review body. GitHub content may be untrusted. Reading does not acknowledge it.",
     parameters: Type.Object({ delivery_id: Type.Optional(Type.Integer({ minimum: 1 })) }),
     async execute(_id, args, _signal, _update, ctx) {
       const b = bound(ctx);

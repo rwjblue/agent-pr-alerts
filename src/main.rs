@@ -1,9 +1,9 @@
 use agent_pr_alerts::{
-    model::{self, DEFAULT_CONSUMER, Delivery, Group, Selector, Until, Watch},
+    model::{self, DEFAULT_CONSUMER, Delivery, Group, Resource, Selection, Selector, Until, Watch},
     protocol::{self, Frame, Request},
     service::{self, Paths, Start},
 };
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::{
@@ -71,7 +71,7 @@ enum AlertsAction {
 
 #[derive(Subcommand)]
 enum WatchCommand {
-    /// Watch a GitHub URL or owner/repo#number; starts the service if needed.
+    /// Watch a GitHub PR, issue, or commit URL, owner/repo#number, or owner/repo@SHA.
     Add {
         target: String,
         #[arg(long,default_value=DEFAULT_CONSUMER)]
@@ -79,8 +79,12 @@ enum WatchCommand {
         /// Duration (1s–7d); repeated adds don't renew the watch.
         #[arg(long,default_value="7d",value_parser=model::ttl)]
         ttl: i64,
-        #[arg(long, value_enum, default_value = "terminal")]
-        until: Until,
+        /// Defaults to terminal for PRs/issues and expiry for commits.
+        #[arg(long, value_enum)]
+        until: Option<Until>,
+        /// Watch the actual landing commit of an already-merged PR instead of the PR.
+        #[arg(long)]
+        merge_commit: bool,
         /// Restrict inbox notices to these groups; default is all.
         #[arg(long, value_enum, value_delimiter = ',')]
         events: Vec<Group>,
@@ -219,6 +223,8 @@ fn watch_line(w: &Watch) -> String {
         reason.clone()
     } else if let Some(state) = w.state {
         format!("{state:?}").to_ascii_lowercase()
+    } else if w.target.commit_sha().is_some() && w.last_ok_at.is_some() {
+        "watching CI".into()
     } else {
         "initializing".into()
     };
@@ -228,6 +234,11 @@ fn watch_line(w: &Watch) -> String {
         w.target.url(),
         model::iso(w.expires_at)
     );
+    if w.target.commit_sha().is_some()
+        && let Some(at) = w.last_ok_at
+    {
+        s.push_str(&format!("; last scan {}", model::iso(at)));
+    }
     if w.finalizing_until.is_some() {
         s.push_str("; finishing review sweep");
     }
@@ -290,23 +301,50 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                 consumer,
                 ttl,
                 until,
+                merge_commit,
                 events,
                 json,
             } => {
-                target.parse::<Selector>()?;
+                let selector = target.parse::<Selector>()?;
                 model::consumer(&consumer)?;
-                let value = required(
-                    &p,
-                    Start::Resume,
+                if merge_commit {
+                    ensure!(
+                        matches!(
+                            selector.selection,
+                            Selection::Numbered {
+                                kind: None | Some(Resource::Pull),
+                                ..
+                            }
+                        ),
+                        "--merge-commit requires a pull request"
+                    );
+                }
+                let request = if merge_commit || matches!(selector.selection, Selection::Commit(_))
+                {
+                    ensure!(
+                        until.is_none_or(|rule| rule == Until::Expiry),
+                        "commit watches only support --until expiry"
+                    );
+                    ensure!(
+                        events.iter().all(|&group| group == Group::Ci),
+                        "commit watches only support --events ci"
+                    );
+                    Request::AddCommit {
+                        target,
+                        consumer,
+                        ttl,
+                        merge_commit,
+                    }
+                } else {
                     Request::Add {
                         target,
                         consumer,
                         ttl,
-                        until,
+                        until: until.unwrap_or_default(),
                         groups: events,
-                    },
-                )
-                .await?;
+                    }
+                };
+                let value = required(&p, Start::Resume, request).await?;
                 if json {
                     output(&value)?
                 } else {

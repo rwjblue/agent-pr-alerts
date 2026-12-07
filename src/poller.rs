@@ -1,5 +1,9 @@
-use crate::{github::Base, model::*, service::App};
-use anyhow::{Result, anyhow};
+use crate::{
+    github::{Base, CheckPage},
+    model::*,
+    service::App,
+};
+use anyhow::{Context, Result, anyhow};
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
@@ -30,16 +34,24 @@ pub(crate) async fn run(app: Arc<App>) -> Result<()> {
             .collect();
         due.sort_by_key(|j| (j.poll.next_poll, j.poll.timeline_checkpoint));
         if let Some(first) = due.first() {
-            if first.poll.timeline.is_some() {
-                due.truncate(1);
-            } else {
-                let old = first.poll.timeline_checkpoint;
-                due.retain(|j| {
-                    j.poll.timeline.is_none() && (j.poll.timeline_checkpoint - old).abs() <= OVERLAP
-                });
+            if first.target.commit_sha().is_some() {
+                due.retain(|j| j.target.commit_sha().is_some());
                 due.truncate(20);
+                poll_commits(&app, due).await?;
+            } else {
+                if first.poll.timeline.is_some() {
+                    due.truncate(1);
+                } else {
+                    let old = first.poll.timeline_checkpoint;
+                    due.retain(|j| {
+                        j.target.commit_sha().is_none()
+                            && j.poll.timeline.is_none()
+                            && (j.poll.timeline_checkpoint - old).abs() <= OVERLAP
+                    });
+                    due.truncate(20);
+                }
+                poll_base(&app, due).await?;
             }
-            poll_base(&app, due).await?;
             jobs = app.store()?.jobs(now())?;
         }
         let mut deep = jobs
@@ -53,7 +65,9 @@ pub(crate) async fn run(app: Arc<App>) -> Result<()> {
             })
             .collect::<Vec<_>>();
         deep.sort_by_key(|(at, _)| *at);
-        if !deep.is_empty() {
+        if let Some((_, first)) = deep.first() {
+            let commits = first.target.commit_sha().is_some();
+            deep.retain(|(_, job)| job.target.commit_sha().is_some() == commits);
             continue_checks(
                 &app,
                 deep.into_iter().take(4).map(|(_, j)| j.clone()).collect(),
@@ -73,7 +87,7 @@ pub(crate) async fn run(app: Arc<App>) -> Result<()> {
         let at = now();
         if let Some(job) = jobs
             .into_iter()
-            .filter(|j| j.target.kind == Resource::Pull && j.poll.next_sweep <= at)
+            .filter(|j| j.target.is_pull() && j.poll.next_sweep <= at)
             .min_by_key(|j| (!j.finalizing, j.poll.next_sweep))
         {
             sweep(&app, job).await?;
@@ -109,16 +123,58 @@ async fn poll_base(app: &App, jobs: Vec<Job>) -> Result<()> {
     Ok(())
 }
 
+async fn poll_commits(app: &App, jobs: Vec<Job>) -> Result<()> {
+    let result = {
+        let mut github = app.github.lock().await;
+        match app.authenticate(&mut github).await {
+            Ok(()) => github.commit_checks(&jobs, false).await,
+            Err(err) => Err(err),
+        }
+    };
+    let results = match result {
+        Ok(results) => results,
+        Err(err) => (0..jobs.len()).map(|_| Err(anyhow!("{err}"))).collect(),
+    };
+    let at = now();
+    for (mut job, result) in jobs.into_iter().zip(results) {
+        let sha = job.target.commit_sha().context("expected a commit job")?;
+        if result.is_ok() {
+            job.poll.last_ok = Some(at);
+        }
+        let facts = apply_first_check_page(&mut job.poll, CheckSubject::Commit(sha), result, at);
+        if has_recent_new_fact(app, &job, &facts, at)? {
+            job.poll.last_change = at;
+        }
+        job.poll.next_poll = if job.poll.ci_error.is_some() {
+            at + ERROR_RETRY
+        } else {
+            next_slot(&job.poll, at)
+        };
+        app.save(&job, facts, None, false, at)?;
+    }
+    Ok(())
+}
+
 async fn continue_checks(app: &App, jobs: Vec<Job>) -> Result<()> {
     let result = {
         let mut github = app.github.lock().await;
-        let pages = jobs
-            .iter()
-            .filter_map(|job| job.poll.check_scan.as_ref())
-            .map(|scan| (scan.commit.as_str(), scan.cursor.as_str()))
-            .collect::<Vec<_>>();
         match app.authenticate(&mut github).await {
-            Ok(()) => github.check_pages(&pages).await,
+            Ok(()) if jobs[0].target.commit_sha().is_some() => {
+                github.commit_checks(&jobs, true).await.map(|pages| {
+                    pages
+                        .into_iter()
+                        .map(|page| page.and_then(|p| p.context("missing commit check page")))
+                        .collect()
+                })
+            }
+            Ok(()) => {
+                let pages = jobs
+                    .iter()
+                    .filter_map(|job| job.poll.check_scan.as_ref())
+                    .map(|scan| (scan.commit.as_str(), scan.cursor.as_str()))
+                    .collect::<Vec<_>>();
+                github.check_pages(&pages).await
+            }
             Err(err) => Err(err),
         }
     };
@@ -134,10 +190,15 @@ async fn continue_checks(app: &App, jobs: Vec<Job>) -> Result<()> {
         let mut facts = Vec::new();
         match result {
             Ok(page)
-                if page.signature == scan.signature
+                if page.commit == scan.commit
+                    && page.signature == scan.signature
                     && page.next.as_deref() != Some(&scan.cursor) =>
             {
                 let head = job.poll.head.clone().unwrap_or_default();
+                let subject = job
+                    .target
+                    .commit_sha()
+                    .map_or(CheckSubject::Head(&head), CheckSubject::Commit);
                 scan.checks.extend(page.checks.iter().cloned());
                 let complete = page.next.is_none()
                     && scan.checks.len() == scan.expected as usize
@@ -153,7 +214,7 @@ async fn continue_checks(app: &App, jobs: Vec<Job>) -> Result<()> {
                 } else {
                     page.checks
                 };
-                facts = apply_checks(&mut job.poll, &head, checks, complete);
+                facts = apply_checks(&mut job.poll, subject, checks, complete);
                 if complete {
                     job.poll.ci_next_full = at + HEAVY_SWEEP;
                     job.poll.ci_signature = Some(scan.signature);
@@ -325,7 +386,61 @@ fn apply_base(app: &App, job: &mut Job, base: Base) -> Result<()> {
         poll.timeline = None;
         poll.timeline_checkpoint = poll.timeline_checkpoint.max(base.started_at);
     }
-    match base.ci {
+    facts.extend(apply_first_check_page(
+        poll,
+        CheckSubject::Head(base.head.as_deref().unwrap_or_default()),
+        base.ci,
+        at,
+    ));
+    if head_changed || poll.state != Some(base.state) {
+        poll.last_change = at;
+    }
+    poll.head = base.head;
+    poll.state = Some(base.state);
+    poll.base_error = base.timeline_error;
+    if poll.base_error.is_none() {
+        poll.last_ok = Some(at);
+    }
+    if has_recent_new_fact(app, job, &facts, at)? {
+        job.poll.last_change = at;
+    }
+    job.poll.next_poll = if job.poll.base_error.is_some() {
+        at + if job.finalizing { 15 } else { ERROR_RETRY }
+    } else if job.poll.timeline.is_some() {
+        at
+    } else {
+        next_slot(&job.poll, at)
+    };
+    app.save(
+        job,
+        facts,
+        base.terminal_at.map(|t| (base.state, t)),
+        job.finalizing
+            && matches!(job.target.kind, TargetKind::Issue { .. })
+            && job.poll.timeline.is_none()
+            && job.poll.base_error.is_none(),
+        at,
+    )
+}
+
+fn next_slot(poll: &PollState, at: i64) -> i64 {
+    // Round to shared five-second slots rather than making separate per-watch timers.
+    ((at + poll.cadence(at) + 4) / 5) * 5
+}
+
+#[derive(Clone, Copy)]
+enum CheckSubject<'a> {
+    Head(&'a str),
+    Commit(&'a str),
+}
+
+fn apply_first_check_page(
+    poll: &mut PollState,
+    subject: CheckSubject<'_>,
+    page: Result<Option<CheckPage>>,
+    at: i64,
+) -> Vec<Fact> {
+    match page {
         Ok(Some(page)) => {
             let complete = page.next.is_none()
                 && page.checks.len() == page.expected as usize
@@ -336,8 +451,7 @@ fn apply_base(app: &App, job: &mut Job, base: Base) -> Result<()> {
                     .collect::<HashSet<_>>()
                     .len()
                     == page.checks.len();
-            let head = base.head.as_deref().unwrap_or_default();
-            facts.extend(apply_checks(poll, head, page.checks.clone(), complete));
+            let facts = apply_checks(poll, subject, page.checks.clone(), complete);
             if complete {
                 poll.check_scan = None;
                 poll.ci_next_full = at + HEAVY_SWEEP;
@@ -372,48 +486,26 @@ fn apply_base(app: &App, job: &mut Job, base: Base) -> Result<()> {
                 poll.check_scan = None;
                 poll.ci_error = Some("check connection is incomplete".into());
             }
+            facts
         }
         Ok(None) => {
             poll.check_scan = None;
             poll.ci_error = None;
+            Vec::new()
         }
         Err(err) => {
             poll.ci_error = Some(err.to_string());
+            Vec::new()
         }
     }
-    if head_changed || poll.state != Some(base.state) {
-        poll.last_change = at;
-    }
-    poll.head = base.head;
-    poll.state = Some(base.state);
-    poll.base_error = base.timeline_error;
-    if poll.base_error.is_none() {
-        poll.last_ok = Some(at);
-    }
-    if has_recent_new_fact(app, job, &facts, at)? {
-        job.poll.last_change = at;
-    }
-    // Round to shared five-second slots rather than making separate per-watch timers.
-    job.poll.next_poll = if job.poll.base_error.is_some() {
-        at + if job.finalizing { 15 } else { ERROR_RETRY }
-    } else if job.poll.timeline.is_some() {
-        at
-    } else {
-        ((at + job.poll.cadence(at) + 4) / 5) * 5
-    };
-    app.save(
-        job,
-        facts,
-        base.terminal_at.map(|t| (base.state, t)),
-        job.finalizing
-            && job.target.kind == Resource::Issue
-            && job.poll.timeline.is_none()
-            && job.poll.base_error.is_none(),
-        at,
-    )
 }
 
-fn apply_checks(poll: &mut PollState, head: &str, checks: Vec<Check>, complete: bool) -> Vec<Fact> {
+fn apply_checks(
+    poll: &mut PollState,
+    subject: CheckSubject<'_>,
+    checks: Vec<Check>,
+    complete: bool,
+) -> Vec<Fact> {
     let mut facts = Vec::new();
     let mut present = HashSet::new();
     let mut successes = HashMap::<String, Vec<Check>>::new();
@@ -426,7 +518,7 @@ fn apply_checks(poll: &mut PollState, head: &str, checks: Vec<Check>, complete: 
                 old.outcome != Outcome::Failed || old.at != check.at || old.verdict != check.verdict
             });
             if changed && check.at.is_some() {
-                facts.push(check_fact(&check, head, EventKind::CheckFailed));
+                facts.push(check_fact(&check, subject, EventKind::CheckFailed));
             }
             if poll
                 .failures
@@ -457,20 +549,24 @@ fn apply_checks(poll: &mut PollState, head: &str, checks: Vec<Check>, complete: 
                 .is_some_and(|failure| failure.at <= check.at)
             {
                 poll.failures.remove(&logical);
-                facts.push(check_fact(check, head, EventKind::CheckRecovered));
+                facts.push(check_fact(check, subject, EventKind::CheckRecovered));
             }
         }
     }
     facts
 }
 
-fn check_fact(c: &Check, head: &str, kind: EventKind) -> Fact {
+fn check_fact(c: &Check, subject: CheckSubject<'_>, kind: EventKind) -> Fact {
+    let (field, sha) = match subject {
+        CheckSubject::Head(sha) => ("head_sha", sha),
+        CheckSubject::Commit(sha) => ("commit_sha", sha),
+    };
     Fact {
-        key: format!("{kind:?}:{head}:{}:{}:{:?}", c.id, c.verdict, c.at),
+        key: format!("{kind:?}:{sha}:{}:{}:{:?}", c.id, c.verdict, c.at),
         kind,
         source_at: c.at,
         node_id: None,
-        details: json!({"head_sha":head,"name":c.name,"conclusion":c.verdict,"url":c.url,"check_id":c.id}),
+        details: json!({(field):sha,"name":c.name,"conclusion":c.verdict,"url":c.url,"check_id":c.id}),
     }
 }
 
@@ -568,16 +664,29 @@ mod tests {
         let a = check("1", "a", Outcome::Failed, 100);
         let b = check("2", "b", Outcome::Failed, 110);
         assert_eq!(
-            apply_checks(&mut state, "sha", vec![a.clone()], true).len(),
+            apply_checks(&mut state, CheckSubject::Head("sha"), vec![a.clone()], true).len(),
             1
         );
-        let events = apply_checks(&mut state, "sha", vec![a.clone(), b], true);
+        let events = apply_checks(
+            &mut state,
+            CheckSubject::Head("sha"),
+            vec![a.clone(), b],
+            true,
+        );
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].details["name"], "b");
         let success = check("3", "a", Outcome::Passed, 120);
-        assert!(apply_checks(&mut state, "sha", vec![success.clone()], false).is_empty());
+        assert!(
+            apply_checks(
+                &mut state,
+                CheckSubject::Head("sha"),
+                vec![success.clone()],
+                false
+            )
+            .is_empty()
+        );
         assert_eq!(
-            apply_checks(&mut state, "sha", vec![success], true)[0].kind,
+            apply_checks(&mut state, CheckSubject::Head("sha"), vec![success], true)[0].kind,
             EventKind::CheckRecovered
         );
     }
