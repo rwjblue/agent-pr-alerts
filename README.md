@@ -66,6 +66,13 @@ To watch an already-merged PR's landing commit from Pi, use
 `/agent-pr-alerts watch https://github.com/OWNER/REPO/pull/42 --merge-commit`.
 A commit URL or `OWNER/REPO@FULL_SHA` also works without that flag.
 
+## Claude Code (preview)
+
+The [Claude Code Mod](packages/claude-code/README.md) starts a turn in the
+open, saved terminal chat when new feedback arrives, using Claude's normal
+permissions and the operator's existing instructions. The preview requires
+a checkout binary with `events snapshot` and Claude Code CLI 2.1.335 or later.
+
 ## Other coding agents
 
 Install the portable skill from the binary. No Node.js, GitHub credentials,

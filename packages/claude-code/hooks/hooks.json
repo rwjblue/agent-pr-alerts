@@ -1,0 +1,4 @@
+{
+  "description": "Receive local Agent PR Alerts without holding a model tool call open.",
+  "modules": ["./register.js"]
+}
