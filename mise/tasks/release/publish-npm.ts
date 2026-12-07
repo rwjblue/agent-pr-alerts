@@ -4,6 +4,7 @@
 // This job only handles an already packed artifact. Do not install build dependencies with OIDC access.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { command } from "../../../scripts/command.ts";
 
@@ -15,7 +16,8 @@ if (process.env.GITHUB_ACTIONS !== "true" || process.env.GITHUB_REF_PROTECTED !=
 }
 
 const version = tag.slice(1);
-const tarball = `dist/rwjblue-pi-agent-pr-alerts-${version}.tgz`;
+// Without an absolute path or ./, npm reads dist/file.tgz as GitHub shorthand.
+const tarball = resolve("dist", `rwjblue-pi-agent-pr-alerts-${version}.tgz`);
 const registry = "https://registry.npmjs.org";
 const integrity = `sha512-${createHash("sha512").update(readFileSync(tarball)).digest("base64")}`;
 
@@ -36,7 +38,8 @@ if (await checkPublished()) {
   console.log(`${name}@${version} is already public and matches the tarball`);
 } else {
   command("npm", ["publish", tarball, "--ignore-scripts", "--registry", registry, "--access", "public", "--provenance"]);
-  for (let attempt = 0; attempt < 12; attempt++) {
+  // npm can accept the upload before making the version publicly visible.
+  for (let attempt = 0; attempt < 36; attempt++) {
     if (await checkPublished()) {
       console.log(`${name}@${version} is public and matches the tarball`);
       process.exit(0);
