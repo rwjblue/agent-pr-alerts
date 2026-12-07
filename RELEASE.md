@@ -3,8 +3,16 @@
 Push a protected version tag to publish. That tag is the release approval.
 The workflow checks the tag, generates release notes from the changelog, and
 builds and attests native archives for macOS arm64 and Linux x64 plus a Pi
-tarball. The GitHub release contains those archives and their checksums. The
-install jobs verify the published archives.
+tarball. The GitHub release contains those archives and their checksums. After
+both native install checks pass, the npm job publishes the same Pi tarball
+using Trusted Publishing. It does not rebuild the package.
+
+The Pi workspace’s `prepack` hook runs `mise run release:build-pi` to compile
+the extension and bundle the skill and changelog. This only runs when a
+maintainer packs or publishes from a checkout, not when users install it.
+Run `mise run release:pi` to pack and smoke-test it. After preparing a new
+version, use `mise exec -- npm publish --workspace packages/pi --dry-run` to
+preview a workspace publish without uploading.
 
 ## Prepare a release
 
@@ -37,8 +45,27 @@ the link works outside GitHub too. CI checks for that link.
    jj git push --remote origin --tag vX.Y.Z
    ```
 
-4. Check the **Release** workflow, including both published-install jobs.
-   Confirm the GitHub release notes match the dated changelog entry. Don't
-   move or delete a release tag if a job fails. Retry failed checks on the
-   same tag; if publishing partially succeeded, inspect the existing GitHub
-   release and assets before retrying.
+4. Check the **Release** workflow, including the native install and npm jobs.
+   Confirm the GitHub release notes match the dated changelog entry. Test a
+   clean `pi install npm:@rwjblue/pi-agent-pr-alerts@X.Y.Z`.
+
+Don't move or delete a release tag if a job fails. Retry failed jobs on the
+same tag. The npm job accepts an existing version only if its registry
+integrity matches the checked tarball.
+
+## One-time npm setup
+
+The npm package was bootstrapped from the attested `v0.1.0` GitHub tarball.
+Keep `main` and release tags protected. The GitHub `npm-release` environment
+should allow only release tags (`v[0-9]*`), not branches.
+
+When the first automated release is ready to tag, configure [npm Trusted
+Publishing](https://docs.npmjs.com/trusted-publishers/) for this package:
+
+```sh
+mise exec -- npm trust github @rwjblue/pi-agent-pr-alerts \
+  --repo rwjblue/agent-pr-alerts --file release.yml --env npm-release --allow-publish
+```
+
+The first successful OIDC publish must happen within two days of creating the
+trust configuration. No npm token is needed in GitHub Actions.

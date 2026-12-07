@@ -14,6 +14,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
   skill reads its guide from the installed CLI, so upgrades keep the
   instructions current.
   ([#4](https://github.com/rwjblue/agent-pr-alerts/pull/4))
+- Get new Pi extension releases with `pi update --extensions` when installed
+  from npm. ([#6](https://github.com/rwjblue/agent-pr-alerts/pull/6))
 
 ## [0.1.0] - 2026-12-06
 

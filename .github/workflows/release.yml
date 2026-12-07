@@ -90,3 +90,23 @@ jobs:
       - run: mise run release:verify-install
         env:
           GITHUB_TOKEN: ${{ github.token }}
+  npm:
+    needs: install
+    if: github.ref_protected
+    runs-on: ubuntu-24.04
+    environment: npm-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: linux-x64
+          path: dist
+      - run: mise run release:publish-npm
