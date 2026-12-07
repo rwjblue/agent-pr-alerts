@@ -5,6 +5,8 @@ tarball is published there. Some bundle versions never appear on npm.
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-07
+
 ### Added
 
 - Wake a saved chat for fresh GitHub feedback without replaying old alerts.
@@ -37,6 +39,7 @@ tarball is published there. Some bundle versions never appear on npm.
   starting a model turn. Updates wait in the inbox while the chat is closed.
   ([#1](https://github.com/rwjblue/agent-pr-alerts/pull/1))
 
-[unreleased]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.2...HEAD
+[unreleased]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.0...v0.1.2
 [0.1.0]: https://github.com/rwjblue/agent-pr-alerts/tree/v0.1.0

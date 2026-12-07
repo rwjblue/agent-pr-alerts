@@ -5,6 +5,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-07
+
 ### Added
 
 - Wake a saved Pi chat for fresh PR and CI updates, without replaying old alerts
@@ -53,7 +55,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
   to summarize new feedback when you're ready.
   ([#1](https://github.com/rwjblue/agent-pr-alerts/pull/1))
 
-[unreleased]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.2...HEAD
+[unreleased]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/rwjblue/agent-pr-alerts/tree/v0.1.0
