@@ -169,6 +169,8 @@ enum ServiceCommand {
     Run {
         #[arg(long, hide = true)]
         detached: bool,
+        #[arg(long, hide = true, requires = "detached")]
+        launch_mode: Option<String>,
     },
     /// Start or resume polling previously registered watches.
     Start {
@@ -191,13 +193,6 @@ enum ServiceCommand {
 async fn main() -> std::process::ExitCode {
     match execute(Cli::parse()).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(err)
-            if err
-                .downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) =>
-        {
-            std::process::ExitCode::SUCCESS
-        }
         Err(err) => {
             eprintln!("agent-pr-alerts: {err:#}");
             std::process::ExitCode::FAILURE
@@ -357,10 +352,12 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                     }
                 };
                 let value = required(&p, Start::Resume, request).await?;
+                let watch: Watch = serde_json::from_value(value.clone())?;
+                ensure!(watch.id > 0, "service did not confirm a watch ID");
                 if json {
                     output(&value)?
                 } else {
-                    text(&watch_line(&serde_json::from_value(value)?))?
+                    text(&watch_line(&watch))?
                 }
             }
             WatchCommand::List {
@@ -454,27 +451,41 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
             }
             EventCommand::Count { consumer } => {
                 model::consumer(&consumer)?;
-                let v = service::request(&p, Start::Existing, Request::Count { consumer })
+                let v = match service::request(&p, Start::Existing, Request::Count { consumer })
                     .await?
-                    .unwrap_or_else(|| json!({"unread":0,"active_watches":0}));
+                {
+                    Some(v) => v,
+                    None if p.stopped() => {
+                        bail!("service was stopped; use service start to resume it")
+                    }
+                    None => json!({"unread":0,"active_watches":0}),
+                };
                 output(&v)?;
             }
             EventCommand::Snapshot { consumer, after } => {
-                output(&serde_json::to_value(service::inbox_snapshot(
-                    &p, &consumer, after,
-                )?)?)?;
+                output(&service::inbox_snapshot(&p, &consumer, after).await?)?;
             }
             EventCommand::Follow { consumer } => {
                 model::consumer(&consumer)?;
-                if let Some(mut reader) = service::follow(&p, consumer).await? {
+                let mut reconnect = false;
+                'connect: while let Some(mut reader) =
+                    service::follow(&p, &consumer, reconnect).await?
+                {
+                    reconnect = true;
                     loop {
-                        match protocol::response(&mut reader).await? {
+                        let frame = match protocol::response(&mut reader).await {
+                            Ok(frame) => frame,
+                            Err(err) if protocol::transport_closed(&err) => continue 'connect,
+                            Err(err) => return Err(err),
+                        };
+                        match frame {
                             Some(Frame::Event { delivery }) => {
                                 output(&serde_json::to_value(delivery)?)?
                             }
-                            Some(Frame::End) => break,
+                            Some(Frame::End) => break 'connect,
                             Some(Frame::Error { message }) => bail!("{message}"),
-                            _ => bail!("local event stream disconnected"),
+                            Some(Frame::Updating) | None => continue 'connect,
+                            _ => bail!("unexpected local event stream frame"),
                         }
                     }
                 }
@@ -527,12 +538,23 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
             }
         },
         AlertsAction::Service {
-            command: ServiceCommand::Run { detached },
-        } => service::run(p, detached).await?,
+            command:
+                ServiceCommand::Run {
+                    detached,
+                    launch_mode,
+                },
+        } => {
+            service::run(
+                p,
+                detached,
+                launch_mode.as_deref().map(Start::parse_mode).transpose()?,
+            )
+            .await?
+        }
         AlertsAction::Service {
             command: ServiceCommand::Start { json },
         } => {
-            let v = required(&p, Start::Resume, Request::Status).await?;
+            let v = required(&p, Start::Resume, Request::Resume).await?;
             if json {
                 output(&v)?
             } else {
@@ -559,7 +581,7 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
         | AlertsAction::Service {
             command: ServiceCommand::Status { json },
         } => {
-            let v=service::request(&p,Start::Never,Request::Status).await?.unwrap_or_else(||json!({"running":false,"explicitly_stopped":p.stopped(),"state_dir":p.state}));
+            let v = service::status(&p).await?;
             if json {
                 output(&v)?
             } else if v["running"] != true {

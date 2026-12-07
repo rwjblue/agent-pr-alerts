@@ -18,6 +18,10 @@ pub(crate) async fn run(app: Arc<App>) -> Result<()> {
     let mut pruned_at = 0;
     let mut wakes = app.changes.subscribe();
     loop {
+        if app.paused()? {
+            wakes.changed().await?;
+            continue;
+        }
         let at = now();
         if app.store()?.expire(at)? {
             app.changed();

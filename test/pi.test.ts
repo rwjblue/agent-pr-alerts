@@ -219,6 +219,42 @@ test("Pi wakes and labels a PR merge conflict", { timeout: 35_000 }, async t => 
   assert.deepEqual(await f.inbox("pi:conflicts"), []);
 });
 
+test("Pi keeps its inbox cursor while the running daemon is replaced", { timeout: 20_000 }, async t => {
+  const f = await fixture(t);
+  const { installed } = await f.json<{ installed?: { generation: number } }>("service", "status");
+  if (!installed) { t.skip("historical CLI does not support managed upgrades"); return; }
+  useFixtureEnv(t, f);
+  const chat = harness(f.dir, "upgrade");
+  chat.save();
+  await f.add(1, "pi:upgrade");
+  const initial = await eventually(f.status, s => s.coverage[0]?.last_ok_at === epoch);
+  f.target(1).timeline = [comment(1, epoch + 1)];
+  await f.time(initial.coverage[0].next_poll_at);
+  await eventually(() => f.inbox("pi:upgrade"), rows => rows.length === 1);
+  chat.emit("session_start");
+  t.after(() => { chat.emit("session_shutdown"); });
+  await eventually(() => chat.stats.get("agent-pr-alerts"), value => value === "PR alerts: 1 unread");
+  assert.equal(chat.turns.length, 0, "establish a cursor for existing backlog without waking");
+  for (const [name, value] of Object.entries({
+    AGENT_PR_ALERTS_TEST_GENERATION: String(installed.generation + 1),
+    AGENT_PR_ALERTS_TEST_STARTUP_DELAY_MS: "3000",
+  })) {
+    const prior = process.env[name];
+    process.env[name] = value;
+    t.after(() => { if (prior === undefined) delete process.env[name]; else process.env[name] = prior; });
+  }
+  const due = (await f.status()).coverage[0].next_poll_at;
+  await eventually(f.status, s => !s.running);
+  await new Promise(resolve => setTimeout(resolve, 850)); // A snapshot returned updating, but B is still initializing.
+  assert.equal(chat.stats.get("agent-pr-alerts"), "PR alerts: 1 unread");
+  assert.equal(chat.turns.length, 0);
+  f.target(1).timeline.push(comment(2, due));
+  await f.time(due);
+  await eventually(() => chat.stats.get("agent-pr-alerts"), value => value === "PR alerts: 2 unread");
+  assert.equal(chat.turns.length, 1, "a new delivery after maintenance should still wake the same chat");
+  assert.equal((await f.inbox("pi:upgrade")).length, 2, "refresh never ACKs inbox deliveries");
+});
+
 test("Pi registers a commit or landing SHA, shows commit alerts, and doesn't infer a watch from merge or push", { timeout: 35_000 }, async t => {
   const f = await fixture(t);
   useFixtureEnv(t, f);

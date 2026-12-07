@@ -11,6 +11,10 @@ tarball is published there. Some bundle versions never appear on npm.
   CLI as well to detect conflicts.
   ([#22](https://github.com/rwjblue/agent-pr-alerts/pull/22))
 
+
+- Keep your unread count and inbox position while Agent PR Alerts updates its
+  background service. ([#25](https://github.com/rwjblue/agent-pr-alerts/pull/25))
+
 ## [0.1.3] - 2026-12-07
 
 ### Added

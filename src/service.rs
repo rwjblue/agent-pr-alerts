@@ -2,7 +2,9 @@ use crate::{
     github::Github,
     model::*,
     poller,
-    protocol::{self, Envelope, Frame, Request},
+    protocol::{
+        self, ControlEnvelope, ControlReply, ControlRequest, Envelope, Frame, Hello, Phase, Request,
+    },
     store::{Store, Subscription},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -10,13 +12,13 @@ use serde_json::{Value, json};
 use std::{
     env,
     fs::{self, DirBuilder, File, OpenOptions, TryLockError},
-    io,
+    io::{self, Read},
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -24,13 +26,15 @@ use tokio::{
     io::BufReader,
     net::{UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
-    sync::watch,
+    sync::{Notify, watch},
     time::{Instant, sleep, timeout},
 };
 
 const IDLE: Duration = Duration::from_secs(4);
-const STARTUP: Duration = Duration::from_secs(8);
+mod managed;
+use managed::{Ready, Startup};
 
+#[derive(Clone)]
 pub struct Paths {
     pub state: PathBuf,
     socket: PathBuf,
@@ -84,10 +88,10 @@ impl Paths {
         self.state.join("watch.sqlite3").is_file()
     }
     pub fn stopped(&self) -> bool {
-        self.state.join("stopped").is_file()
-    }
-    fn clear_stop(&self) -> Result<()> {
-        remove_file(&self.state.join("stopped"))
+        managed::saved(self)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.paused)
     }
 }
 
@@ -110,35 +114,30 @@ fn check_private_dir(path: &Path) -> Result<()> {
     );
     Ok(())
 }
-/// Read committed inbox state without connecting to (or starting) the daemon.
-/// A matching SQLite schema works even if an older poller is still running.
-pub fn inbox_snapshot(paths: &Paths, to: &str, after: Option<i64>) -> Result<InboxSnapshot> {
+/// A snapshot coordinates an upgrade without waking an idle poller.
+pub async fn inbox_snapshot(paths: &Paths, to: &str, after: Option<i64>) -> Result<Value> {
     consumer(to)?;
-    let empty = || InboxSnapshot {
-        cursor: after.unwrap_or_default(),
-        paused: paths.stopped(),
-        ..Default::default()
-    };
-    let db_path = paths.state.join("watch.sqlite3");
-    let md = match fs::symlink_metadata(&db_path) {
-        Ok(md) => md,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(empty()),
-        Err(err) => return Err(err).context("inspect watch database"),
-    };
-    check_private_dir(&paths.state)?;
-    ensure!(
-        md.is_file() && md.uid() == uid(),
-        "watch database must be an owned regular file"
-    );
-    // SQLite's NOFOLLOW rejects symlinked parent components too (e.g. /tmp on macOS).
-    // Resolve the checked state directory, but never the database file itself.
-    let canonical_db = paths.state.canonicalize()?.join("watch.sqlite3");
-    let Some(db) = Store::open_snapshot(&canonical_db)? else {
-        return Ok(empty());
-    };
-    let mut snapshot = db.snapshot(to, now(), after)?;
-    snapshot.paused = paths.stopped();
-    Ok(snapshot)
+    if let Err(err) =
+        managed::ensure_ready(paths, Start::Snapshot, Instant::now() + managed::WAIT).await
+    {
+        if err.downcast_ref::<tokio::time::error::Elapsed>().is_some() {
+            return Ok(json!({"updating":true}));
+        }
+        return Err(err);
+    }
+    if managed::saved(paths)?.is_none() {
+        return Ok(serde_json::to_value(InboxSnapshot {
+            cursor: after.unwrap_or_default(),
+            ..Default::default()
+        })?);
+    }
+    let db = crate::store::migrations::open_read(&managed::database(paths)?)?;
+    Ok(serde_json::to_value(Store::read_snapshot(
+        db,
+        to,
+        now(),
+        after,
+    )?)?)
 }
 
 fn lock_file(path: &Path) -> Result<File> {
@@ -148,6 +147,7 @@ fn lock_file(path: &Path) -> Result<File> {
         .create(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?)
 }
 fn remove_file(path: &Path) -> Result<()> {
@@ -163,6 +163,27 @@ pub enum Start {
     Never,
     Existing,
     Resume,
+    Snapshot,
+}
+
+impl Start {
+    pub fn parse_mode(value: &str) -> Result<Self> {
+        match value {
+            "existing" => Ok(Self::Existing),
+            "resume" => Ok(Self::Resume),
+            "snapshot" => Ok(Self::Snapshot),
+            _ => bail!("invalid internal startup mode"),
+        }
+    }
+
+    fn mode(self) -> &'static str {
+        match self {
+            Self::Existing => "existing",
+            Self::Resume => "resume",
+            Self::Snapshot => "snapshot",
+            Self::Never => unreachable!("Never cannot launch a child"),
+        }
+    }
 }
 
 async fn try_connect(paths: &Paths) -> Result<Option<UnixStream>> {
@@ -170,7 +191,11 @@ async fn try_connect(paths: &Paths) -> Result<Option<UnixStream>> {
         Ok(stream) => {
             check_private_dir(&paths.state)?;
             check_private_dir(paths.socket.parent().context("socket has no parent")?)?;
-            let md = fs::symlink_metadata(&paths.socket)?;
+            let md = match fs::symlink_metadata(&paths.socket) {
+                Ok(md) => md,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
             ensure!(
                 md.file_type().is_socket() && md.uid() == uid(),
                 "not an owned service socket"
@@ -189,73 +214,6 @@ async fn try_connect(paths: &Paths) -> Result<Option<UnixStream>> {
     }
 }
 
-pub async fn connect(paths: &Paths, start: Start) -> Result<Option<UnixStream>> {
-    if let Some(stream) = try_connect(paths).await? {
-        return Ok(Some(stream));
-    }
-    if start == Start::Never || (start == Start::Existing && (!paths.exists() || paths.stopped())) {
-        return Ok(None);
-    }
-    paths.prepare()?;
-    let lock = lock_file(&paths.state.join("launch.lock"))?;
-    let deadline = Instant::now() + STARTUP;
-    loop {
-        match lock.try_lock() {
-            Ok(()) => break,
-            Err(TryLockError::WouldBlock) => {
-                if let Some(stream) = try_connect(paths).await? {
-                    return Ok(Some(stream));
-                }
-                ensure!(
-                    Instant::now() < deadline,
-                    "timed out waiting for another service launcher"
-                );
-                sleep(Duration::from_millis(35)).await;
-            }
-            Err(TryLockError::Error(err)) => return Err(err.into()),
-        }
-    }
-    if let Some(stream) = try_connect(paths).await? {
-        return Ok(Some(stream));
-    }
-    if start == Start::Resume {
-        paths.clear_stop()?;
-    }
-    if paths.stopped() {
-        return Ok(None);
-    }
-    let log = paths.state.join("startup.log");
-    let stderr = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&log)?;
-    let mut child = Command::new(env::current_exe()?)
-        .args(["service", "run", "--detached"])
-        .current_dir(&paths.state)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(stderr)
-        .spawn()
-        .context("start Agent PR Alerts service")?;
-    loop {
-        if let Some(stream) = try_connect(paths).await? {
-            return Ok(Some(stream));
-        }
-        if let Some(status) = child.try_wait()? {
-            bail!(
-                "service exited during startup ({status}); see {}",
-                log.display()
-            );
-        }
-        if Instant::now() >= deadline {
-            bail!("service didn't become ready; see {}", log.display());
-        }
-        sleep(Duration::from_millis(40)).await;
-    }
-}
-
 struct SocketGuard(PathBuf);
 impl Drop for SocketGuard {
     fn drop(&mut self) {
@@ -268,11 +226,79 @@ pub(crate) struct App {
     pub(crate) github: tokio::sync::Mutex<Github>,
     pub(crate) changes: watch::Sender<u64>,
     stopped: AtomicBool,
+    pause_epoch: AtomicI64,
+    draining: AtomicBool,
     in_flight: AtomicUsize,
+    lifecycle: Notify,
+    drain_peer: Mutex<Option<UnixStream>>,
+    poll: OnceLock<tokio::task::AbortHandle>,
+    hello: Hello,
     state: PathBuf,
 }
 
 impl App {
+    fn phase(&self) -> Phase {
+        if self.draining.load(Ordering::Relaxed) || self.stopped.load(Ordering::Relaxed) {
+            Phase::Draining
+        } else {
+            Phase::Ready
+        }
+    }
+
+    fn hello(&self) -> Hello {
+        Hello {
+            phase: self.phase(),
+            pause_epoch: self.pause_epoch.load(Ordering::Relaxed),
+            ..self.hello.clone()
+        }
+    }
+
+    fn begin_drain(&self, instance: &str, target_generation: i64) -> Result<()> {
+        ensure!(instance == self.hello.instance, "daemon instance changed");
+        ensure!(
+            target_generation > self.hello.generation,
+            "replacement must be a newer daemon generation"
+        );
+        ensure!(self.phase() == Phase::Ready, "daemon is already stopping");
+        // A Tokio timer cannot run while the main thread is in SQLite. Arm a
+        // self-only watchdog before accepting this irreversible transition.
+        let deadline = std::time::Instant::now() + protocol::DRAIN_GRACE;
+        std::thread::Builder::new()
+            .name("upgrade-drain".into())
+            .spawn(move || {
+                std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+                // No user destructors, atexit callbacks, or external PID lookup.
+                unsafe { libc::_exit(75) }
+            })?;
+        self.draining.store(true, Ordering::Relaxed);
+        if let Some(poll) = self.poll.get() {
+            poll.abort();
+        }
+        self.changed();
+        self.lifecycle.notify_one();
+        Ok(())
+    }
+
+    pub(crate) fn paused(&self) -> Result<bool> {
+        Ok(self.store()?.control()?.paused)
+    }
+
+    fn resume(&self, expected: i64) -> Result<()> {
+        let db = self.store()?;
+        let control = db.control()?;
+        ensure!(
+            control.pause_epoch == expected,
+            "a newer pause or resume was committed; request was not admitted"
+        );
+        if control.paused {
+            let resumed = db.set_pause(false)?;
+            self.pause_epoch
+                .store(resumed.pause_epoch, Ordering::Relaxed);
+            self.changed();
+        }
+        Ok(())
+    }
+
     pub(crate) fn store(&self) -> Result<MutexGuard<'_, Store>> {
         self.store
             .lock()
@@ -344,7 +370,7 @@ impl App {
 
     async fn request(&self, request: Request) -> Result<Value> {
         let at = now();
-        if self.store()?.expire(at)? {
+        if !matches!(request, Request::Status | Request::Stop) && self.store()?.expire(at)? {
             self.changed();
         }
         match request {
@@ -423,7 +449,7 @@ impl App {
                 self.changed();
                 Ok(json!({"acked":ids}))
             }
-            Request::Status => {
+            Request::Status | Request::Resume => {
                 let db = self.store()?;
                 let jobs = db.jobs(at)?;
                 let rate = self.github.try_lock().ok().map(|g| g.rates());
@@ -446,9 +472,15 @@ impl App {
                 )
             }
             Request::Stop => {
-                lock_file(&self.state.join("stopped"))?;
+                let paused = self.store()?.set_pause(true)?;
+                self.pause_epoch
+                    .store(paused.pause_epoch, Ordering::Relaxed);
                 self.stopped.store(true, Ordering::Relaxed);
+                if let Some(poll) = self.poll.get() {
+                    poll.abort();
+                }
                 self.changed();
+                self.lifecycle.notify_one();
                 Ok(json!({"stopped":true}))
             }
             Request::Follow { .. } => bail!("follow requires a streaming connection"),
@@ -460,6 +492,10 @@ impl App {
         let mut changes = self.changes.subscribe();
         let mut after = 0;
         loop {
+            if self.draining.load(Ordering::Relaxed) {
+                protocol::send(stream, &Frame::Updating).await?;
+                return Ok(());
+            }
             if self.stopped.load(Ordering::Relaxed) {
                 break;
             }
@@ -509,27 +545,134 @@ enum AddMode {
     LandingCommit,
 }
 
-struct InFlight<'a>(&'a AtomicUsize);
+struct InFlight<'a>(&'a App);
+impl<'a> InFlight<'a> {
+    fn enter(app: &'a App) -> Self {
+        app.in_flight.fetch_add(1, Ordering::Relaxed);
+        Self(app)
+    }
+}
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.0.lifecycle.notify_one();
     }
+}
+
+async fn control(app: &App, mut stream: UnixStream, value: Value) -> Result<()> {
+    let frame: ControlEnvelope = serde_json::from_value(value)?;
+    if frame.control != protocol::CONTROL_VERSION {
+        return protocol::send(
+            &mut stream,
+            &ControlReply::Error {
+                message: "unsupported lifecycle protocol".into(),
+            },
+        )
+        .await;
+    }
+    match frame.request {
+        ControlRequest::Hello => {
+            protocol::send(&mut stream, &ControlReply::Hello { hello: app.hello() }).await
+        }
+        ControlRequest::PrepareUpgrade {
+            instance,
+            target_generation,
+        } => {
+            if let Err(err) = app.begin_drain(&instance, target_generation) {
+                return protocol::send(
+                    &mut stream,
+                    &ControlReply::Error {
+                        message: err.to_string(),
+                    },
+                )
+                .await;
+            }
+            let _permit = InFlight::enter(app);
+            let sent = protocol::send(
+                &mut stream,
+                &ControlReply::Draining {
+                    grace_ms: protocol::DRAIN_GRACE.as_millis() as u64,
+                },
+            )
+            .await;
+            if sent.is_ok() {
+                *app.drain_peer
+                    .lock()
+                    .map_err(|_| anyhow!("drain connection unavailable"))? = Some(stream);
+            }
+            sent
+        }
+    }
+}
+
+fn instance_id() -> Result<String> {
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("{:032x}", u128::from_le_bytes(bytes)))
 }
 
 async fn handle(app: Arc<App>, mut stream: UnixStream) -> Result<()> {
     let mut reader = BufReader::new(&mut stream);
-    let Some(envelope) = timeout(
+    let Some(value) = timeout(
         Duration::from_secs(3),
-        protocol::read::<Envelope>(&mut reader, 16 * 1024),
+        protocol::read::<Value>(&mut reader, 16 * 1024),
     )
     .await??
     else {
         return Ok(());
     };
+    if value.get("control").is_some() {
+        return control(&app, stream, value).await;
+    }
+    let envelope: Envelope = serde_json::from_value(value)?;
     if envelope.version != protocol::VERSION {
-        return protocol::send(&mut stream,&Frame::Error{message:"local protocol version mismatch; stop and restart the service with the installed CLI".into()}).await;
+        return protocol::send(
+            &mut stream,
+            &Frame::Error {
+                message: "local application protocol version mismatch".into(),
+            },
+        )
+        .await;
+    }
+    if envelope.instance != app.hello.instance || app.phase() != Phase::Ready {
+        return protocol::send(
+            &mut stream,
+            &Frame::NotAdmitted {
+                message: "daemon is updating or instance changed".into(),
+            },
+        )
+        .await;
+    }
+    match &envelope.request {
+        Request::Add { .. } | Request::AddCommit { .. } | Request::Resume => {
+            let resume = envelope
+                .pause_epoch
+                .context("resume epoch is missing")
+                .and_then(|epoch| app.resume(epoch));
+            if let Err(err) = resume {
+                return protocol::send(
+                    &mut stream,
+                    &Frame::Error {
+                        message: err.to_string(),
+                    },
+                )
+                .await;
+            }
+        }
+        Request::Status | Request::Stop => (),
+        _ if app.paused()? => {
+            return protocol::send(
+                &mut stream,
+                &Frame::Error {
+                    message: "service was stopped; use service start to resume it".into(),
+                },
+            )
+            .await;
+        }
+        _ => (),
     }
     if let Request::Follow { consumer } = envelope.request {
+        protocol::send(&mut stream, &Frame::Ok { value: Value::Null }).await?;
         if let Err(err) = app.follow(&mut stream, &consumer).await {
             let _ = protocol::send(
                 &mut stream,
@@ -541,8 +684,7 @@ async fn handle(app: Arc<App>, mut stream: UnixStream) -> Result<()> {
         }
         return Ok(());
     }
-    app.in_flight.fetch_add(1, Ordering::Relaxed);
-    let _guard = InFlight(&app.in_flight);
+    let _guard = InFlight::enter(&app);
     let frame = match app.request(envelope.request).await {
         Ok(value) => Frame::Ok { value },
         Err(err) => Frame::Error {
@@ -552,128 +694,367 @@ async fn handle(app: Arc<App>, mut stream: UnixStream) -> Result<()> {
     protocol::send(&mut stream, &frame).await
 }
 
-pub async fn run(paths: Paths, detached: bool) -> Result<()> {
+pub async fn run(paths: Paths, detached: bool, mode: Option<Start>) -> Result<()> {
     if detached {
-        // The launcher didn't make us a process group leader. setsid detaches this child
-        // from the invoking terminal without forking an existing async runtime.
-        ensure!(
-            unsafe { libc::setsid() } >= 0,
-            "detach service: {}",
-            io::Error::last_os_error()
-        );
-    }
-    paths.prepare()?;
-    let lock = lock_file(&paths.state.join("service.lock"))?;
-    match lock.try_lock() {
-        Ok(()) => (),
-        Err(TryLockError::WouldBlock) => {
-            bail!("an Agent PR Alerts service already owns this state directory")
+        let mut watchdog = managed::BootWatch::start()?;
+        let result = async {
+            ensure!(
+                unsafe { libc::setsid() } >= 0,
+                "detach service: {}",
+                io::Error::last_os_error()
+            );
+            let start = mode.context("missing internal startup mode")?;
+            let launch = managed::inherited_lock(&paths)?;
+            run_owned(paths, launch, start, Some(&mut watchdog)).await
         }
-        Err(TryLockError::Error(err)) => return Err(err.into()),
+        .await;
+        if let Err(err) = &result
+            && watchdog.armed()
+        {
+            watchdog.finish(Startup::Error {
+                message: format!("{err:#}"),
+            });
+        }
+        return result;
     }
+    ensure!(mode.is_none(), "--launch-mode is internal");
+    paths.prepare()?;
+    let launch = lock_file(&paths.state.join("launch.lock"))?;
+    launch
+        .try_lock()
+        .context("another service launcher owns the state directory")?;
+    run_owned(paths, launch, Start::Resume, None).await
+}
+
+async fn run_owned(
+    paths: Paths,
+    launch: File,
+    start: Start,
+    mut boot: Option<&mut managed::BootWatch>,
+) -> Result<()> {
+    let detached = boot.is_some();
+    // Validate local prerequisites before asking a healthy daemon to exit.
+    let db_path = managed::database(&paths)?;
+    let _ = managed::saved(&paths)?;
+    let github = Github::new()?;
+    let instance = instance_id()?;
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    let (lock, replacing) = managed::replacement_lock(&paths, detached).await?;
+    // Only the service.lock owner can repair a stale, owned socket.
     if let Ok(md) = fs::symlink_metadata(&paths.socket) {
         ensure!(
-            md.file_type().is_socket() && md.uid() == uid(),
-            "refusing to replace non-service socket path"
+            md.file_type().is_socket() && md.uid() == uid() && try_connect(&paths).await?.is_none(),
+            "refusing to replace a live or non-service socket"
         );
         remove_file(&paths.socket)?;
     }
-    if !detached {
-        paths.clear_stop()?;
+    #[cfg(debug_assertions)]
+    if detached
+        && let Some(ms) = env::var("AGENT_PR_ALERTS_TEST_STARTUP_DELAY_MS")
+            .ok()
+            .and_then(|ms| ms.parse::<u16>().ok())
+    {
+        sleep(Duration::from_millis(u64::from(ms))).await;
     }
-    let store = Store::open(&paths.state.join("watch.sqlite3"))?;
-    let github = Github::new()?;
+    let store = Store::open_managed(&db_path, protocol::generation())?;
+    let mut control = store.control()?;
+    if !detached && control.paused {
+        control = store.set_pause(false)?;
+    }
+    let paused = control.paused;
+    if (start == Start::Snapshot && !replacing) || (start != Start::Resume && paused) {
+        drop(store);
+        drop(lock);
+        if let Some(boot) = boot {
+            boot.finish(Startup::Offline);
+        }
+        drop(launch);
+        return Ok(());
+    }
     let listener =
         UnixListener::bind(&paths.socket).context("bind private Agent PR Alerts socket")?;
-    let _socket = SocketGuard(paths.socket.clone());
+    let socket = SocketGuard(paths.socket.clone());
+    let hello = Hello {
+        release: env!("CARGO_PKG_VERSION").into(),
+        generation: protocol::generation(),
+        rpc: vec![protocol::VERSION],
+        schema: crate::store::migrations::SCHEMA,
+        instance,
+        pause_epoch: control.pause_epoch,
+        phase: Phase::Ready,
+    };
     let app = Arc::new(App {
         store: Mutex::new(store),
         github: tokio::sync::Mutex::new(github),
         changes: watch::channel(0).0,
         stopped: AtomicBool::new(false),
+        pause_epoch: AtomicI64::new(control.pause_epoch),
+        draining: AtomicBool::new(false),
         in_flight: AtomicUsize::new(0),
+        lifecycle: Notify::new(),
+        drain_peer: Mutex::new(None),
+        poll: OnceLock::new(),
+        hello,
         state: paths.state,
     });
     let mut poll = tokio::spawn(poller::run(app.clone()));
-    let mut term = signal(SignalKind::terminate())?;
-    let mut int = signal(SignalKind::interrupt())?;
+    app.poll
+        .set(poll.abort_handle())
+        .expect("set poll handle once");
+    if let Some(boot) = boot.take() {
+        boot.finish(Startup::Ready { hello: app.hello() });
+    }
+    drop(launch);
+    let mut poll_done = false;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut idle_since = None;
     let mut connections = tokio::task::JoinSet::new();
-    loop {
+    let result: Result<()> = loop {
+        if app.phase() == Phase::Draining && app.in_flight.load(Ordering::Relaxed) == 0 {
+            break Ok(());
+        }
         tokio::select! {
+            _=app.lifecycle.notified()=>(),
             Some(_) = connections.join_next(), if !connections.is_empty()=>(),
             incoming=listener.accept()=> {
-                let (stream,_)=incoming?;
-                if connections.len()<256 { connections.spawn(handle(app.clone(),stream)); }
+                match incoming {
+                    Ok((stream, _)) if connections.len() < 256 => { connections.spawn(handle(app.clone(), stream)); }
+                    Ok(_) => (),
+                    Err(err) => break Err(err.into()),
+                }
             },
-            done=&mut poll=>{done??; break;},
-            _=term.recv()=>break,
-            _=int.recv()=>break,
+            done=&mut poll, if !poll_done=>{
+                poll_done = true;
+                if app.phase() == Phase::Ready { break done.context("poller failed").and_then(|result| result); }
+            },
+            _=term.recv()=>break Ok(()),
+            _=int.recv()=>break Ok(()),
             _=tick.tick()=>{
-                if app.stopped.load(Ordering::Relaxed) && app.in_flight.load(Ordering::Relaxed)==0 { break; }
-                if app.store()?.active(None,now())?==0 && app.in_flight.load(Ordering::Relaxed)==0 {
-                    if idle_since.get_or_insert_with(Instant::now).elapsed()>=IDLE {break;}
-                } else { idle_since=None; }
+                match app.store().and_then(|db| db.active(None, now())) {
+                    Ok(0) if app.in_flight.load(Ordering::Relaxed) == 0 => {
+                        if idle_since.get_or_insert_with(Instant::now).elapsed() >= IDLE { break Ok(()); }
+                    }
+                    Ok(_) => idle_since = None,
+                    Err(err) => break Err(err),
+                }
             },
         }
-    }
+    };
     app.stopped.store(true, Ordering::Relaxed);
     app.changed();
+    drop(listener);
     poll.abort();
+    if !poll_done {
+        let _ = poll.await;
+    }
     // A clean control frame keeps clients from mistaking idle shutdown for a crash.
     let _ = timeout(Duration::from_millis(350), async {
         while connections.join_next().await.is_some() {}
     })
     .await;
-    Ok(())
+    connections.shutdown().await;
+    let peer = app
+        .drain_peer
+        .lock()
+        .map_err(|_| anyhow!("drain connection unavailable"))?
+        .take();
+    drop(app);
+    drop(socket);
+    drop(lock);
+    if let Some(mut peer) = peer {
+        let _ = protocol::send(&mut peer, &ControlReply::Drained).await;
+    }
+    result
 }
 
-pub async fn request(paths: &Paths, start: Start, request: Request) -> Result<Option<Value>> {
-    let adding_commit = matches!(request, Request::AddCommit { .. });
-    let adding_conflicts =
-        matches!(&request, Request::Add { groups, .. } if groups.contains(&Group::Conflicts));
-    let Some(mut stream) = connect(paths, start).await? else {
-        return Ok(None);
+async fn dispatch(
+    paths: &Paths,
+    start: Start,
+    request: Request,
+    deadline: Instant,
+    reconnect: bool,
+) -> Result<Option<(BufReader<UnixStream>, Frame)>> {
+    let mutation = matches!(
+        request,
+        Request::Add { .. }
+            | Request::AddCommit { .. }
+            | Request::Remove { .. }
+            | Request::Ack { .. }
+            | Request::Resume
+            | Request::Stop
+    );
+    let resume = matches!(
+        request,
+        Request::Add { .. } | Request::AddCommit { .. } | Request::Resume
+    );
+    let pause_epoch = if resume {
+        Some(managed::pause_epoch(paths, deadline).await?)
+    } else {
+        None
     };
-    protocol::send(
-        &mut stream,
-        &Envelope {
-            version: protocol::VERSION,
-            request,
-        },
-    )
-    .await?;
-    let result = timeout(
-        Duration::from_secs(65),
-        protocol::response(&mut BufReader::new(stream)),
-    )
-    .await
-    .context("service did not respond in time")??;
-    match result {
-        Some(Frame::Ok { value }) => Ok(Some(value)),
-        Some(Frame::Error { message }) => bail!("{message}"),
-        _ if adding_commit => bail!(
-            "service disconnected while adding a commit watch; if upgrading, run `agent-pr-alerts service stop` and retry with the new CLI"
-        ),
-        _ if adding_conflicts => bail!(
-            "service disconnected while adding a conflict watch; if upgrading, run `agent-pr-alerts service stop` and retry with the new CLI"
-        ),
-        _ => bail!("service disconnected before returning a result"),
+    let mut envelope = Envelope {
+        version: protocol::VERSION,
+        instance: String::new(),
+        pause_epoch,
+        request,
+    };
+    loop {
+        ensure!(
+            Instant::now() < deadline,
+            "service is still updating or starting; request was not sent"
+        );
+        let Ready::Serving(hello) = managed::ensure_ready(paths, start, deadline).await? else {
+            return Ok(None);
+        };
+        let Some(stream) = timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            try_connect(paths),
+        )
+        .await
+        .context("service is still updating; request was not sent")??
+        else {
+            managed::backoff().await;
+            continue;
+        };
+        envelope.instance = hello.instance;
+        ensure!(
+            Instant::now() < deadline,
+            "service is still updating or starting; request was not sent"
+        );
+        let context = if mutation {
+            "outcome unknown after dispatch; check saved state before retrying"
+        } else {
+            "local service disconnected after dispatch"
+        };
+        let mut reader = BufReader::new(stream);
+        let admit = async {
+            protocol::send(reader.get_mut(), &envelope).await?;
+            protocol::response(&mut reader).await
+        };
+        let first = if reconnect {
+            match tokio::time::timeout_at(deadline, admit)
+                .await
+                .context("event stream could not reconnect before its deadline")?
+            {
+                Ok(Some(frame)) => frame,
+                Err(err) if !protocol::transport_closed(&err) => return Err(err),
+                _ => {
+                    let _ = tokio::time::timeout_at(deadline, managed::backoff()).await;
+                    continue;
+                }
+            }
+        } else {
+            // Admission gets the normal post-dispatch RPC budget. A follower's
+            // later maintenance reconnect uses its own absolute deadline above.
+            timeout(Duration::from_secs(65), admit)
+                .await
+                .context(context)?
+                .context(context)?
+                .context(context)?
+        };
+        match first {
+            Frame::NotAdmitted { .. } => {
+                let _ = timeout(
+                    deadline.saturating_duration_since(Instant::now()),
+                    managed::backoff(),
+                )
+                .await;
+            }
+            frame => return Ok(Some((reader, frame))),
+        }
     }
 }
 
-pub async fn follow(paths: &Paths, to: String) -> Result<Option<BufReader<UnixStream>>> {
-    let Some(mut stream) = connect(paths, Start::Existing).await? else {
+pub async fn request(paths: &Paths, start: Start, request: Request) -> Result<Option<Value>> {
+    let Some((_, frame)) =
+        dispatch(paths, start, request, Instant::now() + managed::WAIT, false).await?
+    else {
         return Ok(None);
     };
-    protocol::send(
-        &mut stream,
-        &Envelope {
-            version: protocol::VERSION,
-            request: Request::Follow { consumer: to },
+    match frame {
+        Frame::Ok { value } => Ok(Some(value)),
+        Frame::Error { message } => bail!("{message}"),
+        _ => bail!("unexpected application response; outcome unknown after dispatch"),
+    }
+}
+
+pub async fn follow(
+    paths: &Paths,
+    to: &str,
+    reconnect: bool,
+) -> Result<Option<BufReader<UnixStream>>> {
+    let budget = if reconnect {
+        managed::RECONNECT
+    } else {
+        managed::WAIT
+    };
+    let Some((reader, frame)) = dispatch(
+        paths,
+        Start::Existing,
+        Request::Follow {
+            consumer: to.into(),
         },
+        Instant::now() + budget,
+        reconnect,
     )
-    .await?;
-    Ok(Some(BufReader::new(stream)))
+    .await?
+    else {
+        return Ok(None);
+    };
+    match frame {
+        Frame::Ok { .. } => Ok(Some(reader)),
+        Frame::End => Ok(None),
+        Frame::Error { message } => bail!("{message}"),
+        _ => bail!("unexpected follow admission response"),
+    }
+}
+
+pub async fn status(paths: &Paths) -> Result<Value> {
+    let deadline = Instant::now() + managed::WAIT;
+    let served = timeout(managed::WAIT, managed::hello(paths))
+        .await
+        .context("service status unavailable")??;
+    let mut value = json!({"running":served.is_some()});
+    if let Some(h) = served
+        .as_ref()
+        .filter(|h| h.phase == Phase::Ready && h.rpc.contains(&protocol::VERSION))
+    {
+        // Diagnostic details must describe the same instance as the hello.
+        let details = async {
+            let Some(mut stream) = try_connect(paths).await? else {
+                return Ok(None);
+            };
+            protocol::send(
+                &mut stream,
+                &Envelope {
+                    version: protocol::VERSION,
+                    instance: h.instance.clone(),
+                    pause_epoch: None,
+                    request: Request::Status,
+                },
+            )
+            .await?;
+            protocol::response(&mut BufReader::new(stream)).await
+        };
+        if let Ok(Ok(Some(Frame::Ok { value: details }))) =
+            timeout(deadline.saturating_duration_since(Instant::now()), details).await
+        {
+            value = details;
+        }
+    }
+    let phase = if let Some(h) = &served {
+        json!(h.phase)
+    } else if try_connect(paths).await?.is_some() {
+        value["running"] = json!(true);
+        json!("unmanaged")
+    } else {
+        json!("offline")
+    };
+    value["installed"] = json!({"release":env!("CARGO_PKG_VERSION"), "generation":protocol::generation(), "rpc":[protocol::VERSION], "schema":crate::store::migrations::SCHEMA});
+    value["serving"] = json!(served);
+    value["phase"] = phase;
+    value["explicitly_stopped"] = json!(paths.stopped());
+    value["state_dir"] = json!(paths.state);
+    Ok(value)
 }

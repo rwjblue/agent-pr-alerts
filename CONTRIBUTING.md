@@ -42,6 +42,25 @@ integration test (for example, `mise exec -- node --test test/pi.test.ts`): the
 fixtures expect the debug binary to exist. `mise run release:pi` leaves the
 tarball in `dist/`.
 
+## Managed baseline
+
+Managed upgrades start with database schema 2. There is no upgrade bridge
+from the original schema 1. Start checkout experiments with a new disposable
+profile. For the one-time developer rollout, archive the old development
+profile only after stopping the verified old daemon and other database users
+and taking its launch and writer locks. Treat the SQLite database and its
+WAL/SHM sidecars as a unit and clear the obsolete pause marker as part of that
+deliberate reset. Never remove the lock files or reset a mismatched profile
+automatically. The reset discards the development watches and inbox; do not
+apply it to a managed profile.
+
+See [the architecture](docs/architecture.md) for the handoff and recovery
+contracts. Before publishing, exercise disposable packaged macOS arm64 and
+Linux x64 A → B pairs with both an executable-only upgrade and a test-only
+schema migration. Check watch IDs/deadlines, unread and ACKed deliveries,
+pause intent, and saved poll checkpoints; measure verified readiness separately
+from GitHub request completion.
+
 ## Try the checkout CLI
 
 From the repo root, run the debug binary directly to avoid picking up a released

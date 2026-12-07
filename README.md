@@ -167,10 +167,17 @@ an all-clear, or stop on the first green scan. Old failures show up in watch
 status, not as unread alerts. Commit watches end at expiry (default seven days)
 or removal. Use `--ttl` to shorten one; the only supported event filter is CI.
 
-When upgrading, update the CLI and Pi extension together for commit alerts.
-If an older daemon is still running, run `agent-pr-alerts service stop` and
-retry with the newer CLI. Don't downgrade a state directory that contains
-commit watches; use a separate state directory for the older version.
+For commit alerts, keep the CLI and Pi extension up to date. From the managed
+baseline onward, install a new CLI and use it normally: it replaces the
+background service on first use and keeps your watches and inbox. If a command
+reports that an update is still in progress and the request was not sent, try
+again once the service is ready. If it reports an unknown outcome, check your
+saved state before repeating the request.
+
+`agent-pr-alerts service status --json` shows the installed and serving builds
+separately. A CLI can't downgrade a profile; use a separate state directory for
+an older version. Pre-baseline development profiles are refused, not reset
+automatically. See the [developer rollout notes](CONTRIBUTING.md#managed-baseline).
 
 ## Watch and inbox reference
 

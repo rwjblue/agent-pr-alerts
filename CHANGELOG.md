@@ -11,6 +11,10 @@ Versions follow [Semantic Versioning](https://semver.org/).
   PR watches include it; use `--events conflicts` to receive only conflicts.
   ([#22](https://github.com/rwjblue/agent-pr-alerts/pull/22))
 
+
+- Agent PR Alerts updates its background service automatically and preserves
+  your watches and inbox. ([#25](https://github.com/rwjblue/agent-pr-alerts/pull/25))
+
 ## [0.1.3] - 2026-12-07
 
 ### Added
