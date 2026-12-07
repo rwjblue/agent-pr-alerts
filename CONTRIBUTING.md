@@ -34,7 +34,7 @@ mise run release:pi
 | `mise run release:check` | Changelog format, PR links, and release-note generation. |
 | `mise run check` | Rust formatting and Clippy, plus TypeScript types. |
 | `mise run test` | Builds the debug CLI, runs Rust tests, then exercises the CLI and Pi adapter with local fixtures. |
-| `mise run release:pi` | Builds and packs the Pi extension and bundled skill. It doesn't publish anything. |
+| `mise run release:pi` | Packs the npm workspace and checks that Pi loads the extension and bundled skill from the installed tarball. It doesn't publish anything. |
 
 The tests use a loopback GitHub fixture and temporary state; no GitHub or model
 credentials are needed. Run `mise run test` at least once before running a single
@@ -139,4 +139,5 @@ Add user-visible changes to [Unreleased](CHANGELOG.md) as described in the
 archive on macOS arm64 or Linux x86-64. It builds an optimized binary, packs
 it in `dist/`, then extracts it and checks its version and CLI help. The
 [tagged-release workflow](.github/workflows/release.yml) handles publishing and
-published-install checks; contributors don't need to run those steps.
+published-install checks; contributors don't need to run those steps. See
+[RELEASE.md](RELEASE.md) for the maintainer checklist.
