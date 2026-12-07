@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+#MISE description="Validate the changelog and test release-note generation"
+
+set -euo pipefail
+node scripts/changelog.ts check CHANGELOG.md
+node --test scripts/changelog.test.ts

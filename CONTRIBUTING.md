@@ -22,6 +22,7 @@ CLI live in `src/`, the Pi extension in `packages/pi/`, the portable skill in
 
 ```sh
 mise tasks validate
+mise run release:check
 mise run check
 mise run test
 mise run release:pi
@@ -30,6 +31,7 @@ mise run release:pi
 | Command | What it checks |
 | --- | --- |
 | `mise tasks validate` | Mise task definitions. |
+| `mise run release:check` | Changelog format, PR links, and release-note generation. |
 | `mise run check` | Rust formatting and Clippy, plus TypeScript types. |
 | `mise run test` | Builds the debug CLI, runs Rust tests, then exercises the CLI and Pi adapter with local fixtures. |
 | `mise run release:pi` | Builds and packs the Pi extension and bundled skill. It doesn't publish anything. |
@@ -129,6 +131,9 @@ expect a notice and unread count, not a model turn. For repeatable tests of
 resume, fork, and inbox isolation without real credentials, use the fixtures.
 
 ## Packaging and releases
+
+Add user-visible changes to [Unreleased](CHANGELOG.md) as described in the
+[maintainer checklist](RELEASE.md#prepare-a-release).
 
 `mise run release:stage` is an optional local smoke test for the native release
 archive on macOS arm64 or Linux x86-64. It builds an optimized binary, packs
