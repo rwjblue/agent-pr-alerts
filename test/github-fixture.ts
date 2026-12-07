@@ -107,10 +107,20 @@ export async function fixture(t: TestContext) {
     if (result.pid) pid = result.pid;
     return result;
   };
+  const waitForStop = (explicit = false, timeout = 9_000) => eventually(async () => {
+    try {
+      const row = await status();
+      return !row.running && (!explicit || row.explicitly_stopped === true);
+    } catch (error) {
+      // doctor may connect just before the stopping daemon drops its socket.
+      if (!String(error).includes("service disconnected before returning a result")) throw error;
+      return false;
+    }
+  }, stopped => stopped, timeout);
   t.after(async () => {
     try {
       await cli("service", "stop");
-      await eventually(status, data => !data.running, 6_000);
+      await waitForStop(false, 6_000);
     } catch {
       if (pid) try { process.kill(pid, "SIGKILL"); } catch { /* already exited */ }
     } finally {
@@ -214,7 +224,7 @@ export async function fixture(t: TestContext) {
   }
 
   return {
-    dir, env, cli, json, status, target, hidden, badTimeline, badCheckPage, badReview, requestLog,
+    dir, env, cli, json, status, waitForStop, target, hidden, badTimeline, badCheckPage, badReview, requestLog,
     get now() { return at; }, get notModified() { return restNotModified; },
     setUnavailable(value: boolean) { unavailable = value; }, setActor(value: string) { actor = value; },
     throttleNext() { throttle = true; },

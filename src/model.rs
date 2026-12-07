@@ -338,6 +338,17 @@ pub struct Delivery {
     pub details: Value,
 }
 
+/// Small metadata-only view for hosts that cannot hold a streaming follower.
+#[derive(Default, Serialize)]
+pub struct InboxSnapshot {
+    pub unread: i64,
+    pub active_watches: i64,
+    pub cursor: i64,
+    pub new_unread: i64,
+    pub new_actionable: i64,
+    pub paused: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {

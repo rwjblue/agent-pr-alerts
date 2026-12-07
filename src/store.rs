@@ -1,6 +1,6 @@
 use crate::model::*;
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params, types::Type};
 use serde::de::DeserializeOwned;
 use std::{path::Path, time::Duration};
 
@@ -129,6 +129,23 @@ impl Store {
             v => bail!("unsupported watch database version {v}"),
         }
         Ok(Self(db))
+    }
+
+    pub(crate) fn open_snapshot(path: &Path) -> Result<Option<Self>> {
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .context("open watch database for a read-only snapshot")?;
+        db.busy_timeout(Duration::from_secs(2))?;
+        match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
+            // The daemon can create the file just before it commits the schema.
+            0 => Ok(None),
+            1 => Ok(Some(Self(db))),
+            v => bail!("unsupported watch database version {v}"),
+        }
     }
 
     pub fn bind_actor(&mut self, actor: &str) -> Result<()> {
@@ -315,6 +332,43 @@ impl Store {
             [to],
             |r| r.get(0),
         )?)
+    }
+
+    pub fn snapshot(&self, to: &str, at: i64, after: Option<i64>) -> Result<InboxSnapshot> {
+        consumer(to)?;
+        ensure!(
+            after.is_none_or(|id| id >= 0),
+            "cursor must not be negative"
+        );
+        // Counts and the cursor must describe the same read, even if a poll commits in between.
+        let tx = self.0.unchecked_transaction()?;
+        let (unread, latest): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM deliveries WHERE consumer=?1 AND acked IS NULL",
+            [to],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let active_watches = self.active(Some(to), at)?;
+        let (new_unread, new_actionable) = match after {
+            Some(cursor) if latest > cursor => tx.query_row(
+                "SELECT COUNT(*), COUNT(CASE WHEN json_extract(e.fact, '$.kind') = 'check_failed'
+                    OR (json_extract(e.fact, '$.kind') = 'review_submitted'
+                        AND json_extract(e.fact, '$.details.verdict') = 'CHANGES_REQUESTED') THEN 1 END)
+                 FROM deliveries d JOIN events e ON d.event_id=e.id
+                 WHERE d.consumer=?1 AND d.acked IS NULL AND d.id>?2",
+                params![to, cursor],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?,
+            _ => (0, 0),
+        };
+        tx.commit()?;
+        Ok(InboxSnapshot {
+            unread,
+            active_watches,
+            cursor: latest.max(after.unwrap_or_default()),
+            new_unread,
+            new_actionable,
+            paused: false,
+        })
     }
 
     pub fn show(&self, id: i64, to: &str) -> Result<(Delivery, Option<String>)> {

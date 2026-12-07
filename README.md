@@ -61,6 +61,12 @@ new updates arrive, use the inbox picker to read and acknowledge them, or ask
 Pi to summarize what's unread. Reopening the same saved chat reattaches to its
 inbox. A new chat or fork has a separate inbox, even in the same checkout.
 
+## Claude Code (preview)
+
+The [Claude Code Mod](packages/claude-code/README.md) shows notices in an
+open, saved terminal chat without starting a model turn. The preview requires
+a checkout binary with `events snapshot` and Claude Code CLI 2.1.335 or later.
+
 ## Other coding agents
 
 Install the portable skill from the binary. No Node.js, GitHub credentials,
@@ -100,8 +106,7 @@ Start a new chat or reload skills, then ask:
 
 If your agent doesn't have a saved session ID, give it a unique inbox name to
 reuse in this chat. Later, ask “Check my Agent PR Alerts inbox and summarize new
-feedback.” Outside the Pi integration, updates queue locally but don't pop up in
-the chat on their own.
+feedback.” Without a native adapter, updates queue locally but don't pop up on their own.
 
 ## Try a watch from the terminal
 

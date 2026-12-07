@@ -5,6 +5,12 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Get unread notices in saved Claude Code terminal chats without
+  starting a model turn.
+  ([#9](https://github.com/rwjblue/agent-pr-alerts/pull/9))
+
 ## [0.1.1] - 2026-12-07
 
 ### Added

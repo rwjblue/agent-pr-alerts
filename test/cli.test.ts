@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { check, cliPath, comment, epoch, eventually, fixture, iso, legacy, type Delivery } from "./github-fixture.ts";
@@ -64,6 +66,56 @@ test("concurrent first adds share polling, and durable replay outlives active wa
   assert.equal(f.requestLog.length, requests);
   await f.time(at + 7 * 86_400 + 1);
   await eventually(() => f.inbox("pi:a", "--history"), rows => rows.length === 0);
+});
+
+test("inbox snapshots bound freshness to one consumer without replaying or acknowledging", timed, async t => {
+  const f = await fixture(t);
+  const consumer = "claude:session-a";
+  type Snapshot = { unread: number; cursor: number; active_watches: number; new_unread: number; new_actionable: number; paused: boolean };
+  const snapshot = async (after?: number, key = consumer) => JSON.parse(await f.cli(
+    "events", "snapshot", "--consumer", key, ...(after === undefined ? [] : ["--after", String(after)]),
+  )) as Snapshot;
+  const base = await snapshot();
+  assert.deepEqual(base, { unread: 0, active_watches: 0, cursor: 0, new_unread: 0, new_actionable: 0, paused: false });
+  assert.equal(existsSync(join(f.dir, "watch.sqlite3")), false);
+  assert.equal((await f.status()).running, false);
+  await f.add(1, consumer);
+  const ready = await eventually(f.status, s => s.coverage[0]?.last_ok_at === epoch);
+  f.target(1).checks = [check(1, "FAILURE", epoch + 1)];
+  f.target(1).timeline = [comment(1, epoch + 1), {
+    __typename: "PullRequestReview", id: "request-changes", state: "CHANGES_REQUESTED", submittedAt: iso(epoch + 2),
+    url: "https://github.com/acme/demo/pull/1#pullrequestreview-1", author: { login: "reviewer" },
+  }];
+  await f.time(ready.coverage[0].next_poll_at);
+  const live = await eventually(() => snapshot(base.cursor), data => data.unread === 3);
+  assert.equal(live.new_unread, 3);
+  assert.equal(live.new_actionable, 2);
+  assert.deepEqual(await snapshot(), { ...live, new_unread: 0, new_actionable: 0 });
+  assert.deepEqual(await snapshot(live.cursor), await snapshot());
+  assert.deepEqual(await snapshot(undefined, "claude:session-b"), base);
+  const running = await f.status();
+  assert(running.pid);
+  process.kill(running.pid, "SIGKILL");
+  await f.waitForStop();
+  const requests = f.requestLog.length;
+  assert.deepEqual(await snapshot(), { ...live, new_unread: 0, new_actionable: 0 });
+  assert.equal((await f.status()).running, false, "a snapshot must not revive an unpaused poller after a crash");
+  assert.equal(f.requestLog.length, requests);
+
+  await f.cli("service", "start");
+  await f.cli("watch", "remove", "https://github.com/acme/demo/pull/1", "--consumer", consumer);
+  await f.waitForStop();
+  assert.deepEqual(await snapshot(), { ...live, active_watches: 0, new_unread: 0, new_actionable: 0 });
+  assert.equal((await f.status()).running, false, "retained backlog must not revive a poller after idle exit");
+
+  await f.cli("service", "start");
+  const [read] = await f.inbox(consumer);
+  await f.cli("events", "ack", String(read.id), "--consumer", consumer);
+  assert.equal((await snapshot()).unread, 2);
+  await f.cli("service", "stop");
+  await f.waitForStop(true);
+  assert.deepEqual(await snapshot(live.cursor), { ...base, unread: 2, cursor: live.cursor, paused: true });
+  assert.equal((await f.status()).running, false);
 });
 
 test("partial timeline and check pages, legacy status, and same-head rerun", timed, async t => {
@@ -212,7 +264,7 @@ test("authentication, explicit stop, stale socket, and rate-limit retry", timed,
   assert.ok(status.pid);
   // An abrupt exit leaves the filesystem socket behind and the watch committed.
   process.kill(status.pid, "SIGKILL");
-  await eventually(f.status, s => !s.running);
+  await f.waitForStop();
   const resumed = await f.json<{ pid: number }>("service", "start");
   assert.notEqual(resumed.pid, status.pid);
   f.throttleNext();
@@ -226,7 +278,7 @@ test("authentication, explicit stop, stale socket, and rate-limit retry", timed,
   await f.time(epoch + 182);
   await eventually(f.status, s => s.coverage[0].last_ok_at === epoch + 182);
   await f.cli("service", "stop");
-  await eventually(f.status, s => !s.running && s.explicitly_stopped === true);
+  await f.waitForStop(true);
   assert.equal(await f.cli("events", "follow"), "");
   assert.equal((await f.status()).running, false);
   f.setActor("different-fixture-viewer");

@@ -1,0 +1,12 @@
+{
+  "name": "agent-pr-alerts",
+  "owner": { "name": "Robert Jackson" },
+  "metadata": { "description": "Native plugins for the local Agent PR Alerts inbox." },
+  "plugins": [
+    {
+      "name": "agent-pr-alerts",
+      "source": "./packages/claude-code",
+      "description": "Bring GitHub PR and issue updates back to the Claude Code chat that asked."
+    }
+  ]
+}

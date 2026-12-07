@@ -1,0 +1,10 @@
+{
+  "name": "agent-pr-alerts",
+  "version": "0.1.0",
+  "description": "Get local PR and issue inbox notices in the Claude Code chat that asked.",
+  "author": { "name": "Robert Jackson" },
+  "homepage": "https://github.com/rwjblue/agent-pr-alerts",
+  "repository": "https://github.com/rwjblue/agent-pr-alerts",
+  "license": "MIT",
+  "engines": { "claude-code": ">=2.1.335" }
+}

@@ -124,6 +124,14 @@ enum EventCommand {
         #[arg(long,default_value=DEFAULT_CONSUMER)]
         consumer: String,
     },
+    /// Read local inbox counts and freshness as JSON without starting the service.
+    Snapshot {
+        #[arg(long)]
+        consumer: String,
+        /// Cursor from the previous snapshot; omit to establish a baseline without replay.
+        #[arg(long, value_parser = clap::value_parser!(i64).range(0..))]
+        after: Option<i64>,
+    },
     /// Stream pending then live deliveries as JSON Lines. Exits when there's no active watch.
     Follow {
         #[arg(long,default_value=DEFAULT_CONSUMER)]
@@ -408,6 +416,11 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                     .await?
                     .unwrap_or_else(|| json!({"unread":0,"active_watches":0}));
                 output(&v)?;
+            }
+            EventCommand::Snapshot { consumer, after } => {
+                output(&serde_json::to_value(service::inbox_snapshot(
+                    &p, &consumer, after,
+                )?)?)?;
             }
             EventCommand::Follow { consumer } => {
                 model::consumer(&consumer)?;
