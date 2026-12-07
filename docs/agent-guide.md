@@ -21,6 +21,9 @@ from the operator.
 - In a saved interactive Pi chat with the native extension, use
   `agent_pr_watch` and `agent_pr_inbox`. They already scope to the current chat.
   The user can see notices and acknowledge deliveries in `/agent-pr-alerts inbox`.
+- In Claude Code with the Agent PR Alerts Mod, use its `watch` and `inbox`
+  tools (`mcp__agent-pr-alerts__watch` and `mcp__agent-pr-alerts__inbox`). The
+  user can manage them with `/pr-alerts`.
 - Otherwise use a stable, explicitly chosen consumer key for this chat. Use a
   trustworthy saved session ID if the harness provides one. Don't use a branch
   or working directory as a session ID. If no suitable key is available, ask
