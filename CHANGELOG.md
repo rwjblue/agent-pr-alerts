@@ -7,6 +7,10 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- See unread alerts for the displayed Codex thread in the
+  experimental CLI status line.
+  ([#12](https://github.com/rwjblue/agent-pr-alerts/pull/12))
+
 - See unread counts in Pi even when polling is paused, without restarting
   the poller just to display an inbox with no active watches.
   ([#11](https://github.com/rwjblue/agent-pr-alerts/pull/11))

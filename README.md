@@ -76,6 +76,12 @@ The [OpenCode 2 terminal plugin](packages/opencode/README.md) links the displaye
 saved chat to its local inbox. Try the unread badge and slash commands on 2.4.5.
 It does not start model turns. Desktop and remote servers are not supported.
 
+## Codex CLI (experimental)
+
+The [Codex MCP status-line provider](packages/codex/README.md) shows unread
+counts for the displayed saved thread without starting a model turn. It is
+separate from the portable skill and does not support wake or Desktop.
+
 ## Other coding agents
 
 Install the portable skill from the binary. No Node.js, GitHub credentials,
