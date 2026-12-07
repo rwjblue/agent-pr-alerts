@@ -60,6 +60,9 @@ The first scan sets a baseline, so don't expect old reviews in the inbox. Once
 new updates arrive, use the inbox picker to read and acknowledge them, or ask
 Pi to summarize what's unread. Reopening the same saved chat reattaches to its
 inbox. A new chat or fork has a separate inbox, even in the same checkout.
+With a CLI that supports `events snapshot`, the badge also shows unread alerts
+while polling is paused. To resume notices after a pause, start the service and
+reopen the saved chat.
 
 ## Claude Code (preview)
 

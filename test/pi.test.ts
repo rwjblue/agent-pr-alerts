@@ -113,4 +113,21 @@ test("Pi scopes to the saved chat; opts in to create, resumes backlog, and does 
   await eventually(() => resume.notices, notices => notices.some(n => n.includes("new comment")));
   assert.equal(fork.stats.get("agent-pr-alerts"), undefined);
   assert.equal(b.stats.get("agent-pr-alerts"), undefined);
+
+  await f.cli("service", "stop");
+  await eventually(() => resume.stats.get("agent-pr-alerts"), state => state === "PR alerts: 1 unread · polling paused");
+  resume.emit("session_shutdown");
+  resume.emit("session_start");
+  await eventually(() => resume.stats.get("agent-pr-alerts"), state => state === "PR alerts: 1 unread · polling paused");
+  assert.equal(fork.stats.get("agent-pr-alerts"), undefined);
+  await f.waitForStop(true);
+
+  await f.cli("service", "start");
+  await f.cli("watch", "remove", prUrl, "--consumer", "pi:a");
+  await f.cli("watch", "remove", issueUrl, "--consumer", "pi:a");
+  await f.waitForStop();
+  resume.emit("session_shutdown");
+  resume.emit("session_start");
+  await eventually(() => resume.stats.get("agent-pr-alerts"), state => state === "PR alerts: 1 unread");
+  assert.equal((await f.status()).running, false, "displaying retained backlog does not revive the service");
 });

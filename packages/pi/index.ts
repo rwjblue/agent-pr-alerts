@@ -27,6 +27,8 @@ type Binding = {
   lastHint: number;
   lastNotice: number;
   unread: number;
+  paused: boolean;
+  legacyCounts: boolean;
   auto: boolean;
   revision: number;
   retries: number;
@@ -51,7 +53,8 @@ export default function agentPrAlerts(pi: ExtensionAPI) {
   }
 
   function status(b: Binding) {
-    if (live(b)) b.ctx.ui.setStatus(key, b.unread > 0 ? `PR alerts: ${b.unread} unread` : undefined);
+    if (live(b)) b.ctx.ui.setStatus(key, b.unread || b.paused ?
+      `PR alerts: ${b.unread} unread${b.paused ? " · polling paused" : ""}` : undefined);
   }
 
   function detach() {
@@ -65,11 +68,22 @@ export default function agentPrAlerts(pi: ExtensionAPI) {
   }
 
   async function refresh(b: Binding, attach = false) {
-    const count = await call<Counts>(b, "events", "count");
+    let count: Counts & { paused?: boolean };
+    try {
+      count = b.legacyCounts ? await call<Counts>(b, "events", "count") :
+        await call<Counts & { paused: boolean }>(b, "events", "snapshot");
+    } catch (error) {
+      // Old CLI releases lack the subcommand. Other errors must not fall
+      // back to a daemon request (which can start polling).
+      if (!live(b) || b.legacyCounts || !/unrecognized subcommand ['"]snapshot['"]/.test(String(error))) throw error;
+      b.legacyCounts = true;
+      count = await call<Counts>(b, "events", "count");
+    }
     if (!live(b)) return;
     b.unread = count.unread;
+    b.paused = count.paused === true && (count.unread > 0 || count.active_watches > 0);
     status(b);
-    if (attach && (count.active_watches > 0 || count.unread > 0)) start(b);
+    if (attach && !count.paused && (count.active_watches > 0 || (b.legacyCounts && count.unread > 0))) start(b);
   }
 
   function received(b: Binding, event: Delivery) {
@@ -100,11 +114,12 @@ export default function agentPrAlerts(pi: ExtensionAPI) {
     }, ok => {
       b.child = undefined;
       if (!live(b)) return;
-      // A clean EOF means this consumer is done. Only an explicit new registration
-      // that raced the EOF can restart it; unread backlog alone never loops.
+      // On a clean EOF, show persisted status (including an explicit pause).
+      // Only a new registration that raced the EOF can reattach the follower.
       if (ok) {
         b.retries = 0;
-        if (revision !== b.revision) void refresh(b, true).catch(() => {});
+        const reattach = revision !== b.revision;
+        if (reattach || !b.legacyCounts) void refresh(b, reattach).catch(() => {});
         return;
       }
       if (b.retries >= 5) return;
@@ -125,6 +140,8 @@ export default function agentPrAlerts(pi: ExtensionAPI) {
     if (live(b)) {
       b.revision++;
       b.retries = 0;
+      b.paused = false;
+      status(b);
       start(b);
     }
     return result;
@@ -136,7 +153,8 @@ export default function agentPrAlerts(pi: ExtensionAPI) {
     const id = ctx.sessionManager.getSessionId();
     const b: Binding = {
       id, consumer: `pi:${id}`, ctx, abort: new AbortController(), seen: new Set(), recent: [],
-      lastHint: 0, lastNotice: 0, unread: 0, revision: 0, retries: 0, auto: false,
+      lastHint: 0, lastNotice: 0, unread: 0, paused: false, legacyCounts: false,
+      revision: 0, retries: 0, auto: false,
     };
     for (const entry of ctx.sessionManager.getEntries()) {
       if (entry.type !== "custom" || entry.customType !== autoKey) continue;
