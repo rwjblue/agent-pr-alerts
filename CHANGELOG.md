@@ -7,6 +7,10 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Get unread notices for the displayed OpenCode 2 chat without
+  starting a model turn.
+  ([#10](https://github.com/rwjblue/agent-pr-alerts/pull/10))
+
 - Get unread notices in saved Claude Code terminal chats without
   starting a model turn.
   ([#9](https://github.com/rwjblue/agent-pr-alerts/pull/9))

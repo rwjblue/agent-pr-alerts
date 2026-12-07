@@ -67,6 +67,12 @@ The [Claude Code Mod](packages/claude-code/README.md) shows notices in an
 open, saved terminal chat without starting a model turn. The preview requires
 a checkout binary with `events snapshot` and Claude Code CLI 2.1.335 or later.
 
+## OpenCode (preview)
+
+The [OpenCode 2 terminal plugin](packages/opencode/README.md) links the displayed
+saved chat to its local inbox. Try the unread badge and slash commands on 2.4.5.
+It does not start model turns. Desktop and remote servers are not supported.
+
 ## Other coding agents
 
 Install the portable skill from the binary. No Node.js, GitHub credentials,
