@@ -194,6 +194,31 @@ test("Pi scopes to the saved chat; opts in to create, resumes backlog, and does 
   assert.equal((await f.status()).running, false, "displaying retained backlog does not revive the service");
 });
 
+test("Pi wakes and labels a PR merge conflict", { timeout: 35_000 }, async t => {
+  const f = await fixture(t);
+  if (entry && !/\bconflicts\b/.test(await f.cli("watch", "add", "--help"))) {
+    t.skip("Published CLI predates merge conflict alerts");
+    return;
+  }
+  useFixtureEnv(t, f);
+  const chat = harness(f.dir, "conflicts");
+  chat.save();
+  chat.emit("session_start");
+  t.after(() => { chat.emit("session_shutdown"); });
+
+  f.target(1).mergeable = "MERGEABLE";
+  await chat.command(`watch ${prUrl}`);
+  const ready = await eventually(f.status, s => s.coverage[0]?.last_ok_at === epoch);
+  await eventually(() => existsSync(join(f.dir, "conflicts.jsonl.agent-pr-alerts-wake")), Boolean);
+  f.target(1).mergeable = "CONFLICTING";
+  await f.time(ready.coverage[0].next_poll_at);
+  await eventually(() => chat.turns, rows => rows.length === 1);
+  assert.match((await chat.tool("agent_pr_inbox", {})).content[0].text, /merge_conflict_detected/);
+  await chat.command("inbox");
+  assert.match(chat.confirmations[0], /merge conflict detected/);
+  assert.deepEqual(await f.inbox("pi:conflicts"), []);
+});
+
 test("Pi registers a commit or landing SHA, shows commit alerts, and doesn't infer a watch from merge or push", { timeout: 35_000 }, async t => {
   const f = await fixture(t);
   useFixtureEnv(t, f);

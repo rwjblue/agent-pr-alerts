@@ -350,6 +350,28 @@ fn apply_base(app: &App, job: &mut Job, base: Base) -> Result<()> {
         poll.ci_signature = None;
         poll.check_scan = None;
     }
+    if job.target.is_pull() {
+        if base.state != State::Open {
+            // An observed closure ends the episode even if an expiry watch survives it.
+            poll.conflict_active = false;
+        } else if let Some(conflicting) = base.merge_conflict {
+            if conflicting && !poll.conflict_active {
+                poll.conflict_episode += 1;
+                facts.push(Fact {
+                    // The same head can enter a new episode when only the base moves.
+                    key: format!(
+                        "merge-conflict:{}:{}",
+                        job.generation, poll.conflict_episode
+                    ),
+                    kind: EventKind::MergeConflictDetected,
+                    source_at: None,
+                    node_id: None,
+                    details: json!({"head_sha":base.head}),
+                });
+            }
+            poll.conflict_active = conflicting;
+        }
+    }
     if let (Some(t), state @ (State::Closed | State::Merged)) = (base.terminal_at, base.state)
         && !facts
             .iter()

@@ -209,6 +209,10 @@ impl Store {
             target.commit_sha().is_none() || (until == Until::Expiry && groups == [Group::Ci]),
             "commit watches are CI-only and end at expiry or removal"
         );
+        ensure!(
+            target.is_pull() || !groups.contains(&Group::Conflicts),
+            "--events conflicts is only valid for pull requests"
+        );
         self.expire(at)?;
         let tx = self.0.transaction()?;
         let active: i64 = tx.query_row(

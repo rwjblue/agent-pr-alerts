@@ -5,6 +5,12 @@ tarball is published there. Some bundle versions never appear on npm.
 
 ## [Unreleased]
 
+### Added
+
+- See merge conflict alerts by name in a saved Pi chat's inbox. Update the
+  CLI as well to detect conflicts.
+  ([#22](https://github.com/rwjblue/agent-pr-alerts/pull/22))
+
 ## [0.1.3] - 2026-12-07
 
 ### Added

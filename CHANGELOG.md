@@ -5,6 +5,12 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Get one alert when GitHub confirms a merge conflict on a watched PR. Default
+  PR watches include it; use `--events conflicts` to receive only conflicts.
+  ([#22](https://github.com/rwjblue/agent-pr-alerts/pull/22))
+
 ## [0.1.3] - 2026-12-07
 
 ### Added

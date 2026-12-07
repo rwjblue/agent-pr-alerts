@@ -17,6 +17,7 @@ type Target = {
   number: number; kind: "PullRequest" | "Issue"; id: string; state: string; head: string;
   timeline: Node[]; checks: Node[]; reviews: Node[]; inline: Node[]; closedAt?: string; mergedAt?: string;
   mergeSha?: string; testMergeSha?: string; baseTip?: string; headRepo?: string;
+  mergeable?: string | null;
 };
 type Commit = { sha: string; checks: Node[] | null };
 
@@ -70,8 +71,8 @@ interface Status {
   coverage: Array<{ target: string; last_ok_at: number | null; next_poll_at: number; ci_paging: boolean; ci_error: string | null; base_error: string | null; hydrate_error: string | null; failing_checks?: string[] }>;
 }
 export interface Delivery {
-  id: number; event_id: number; watch_id: number; consumer: string; kind: string; target_url: string;
-  source_at: number; observed_at: number; details: Record<string, unknown>; acked: boolean;
+  version: number; id: number; event_id: number; watch_id: number; consumer: string; kind: string; target_url: string;
+  source_at: number | null; observed_at: number; details: Record<string, unknown>; acked: boolean;
 }
 
 export async function fixture(t: TestContext) {
@@ -83,6 +84,7 @@ export async function fixture(t: TestContext) {
   const requestLog: Array<{ query: string; at: number; ids: string[] }> = [];
   const hidden = new Set<string>();
   const badTimeline = new Set<string>();
+  const badMergeability = new Set<string>();
   const badCheckPage = new Set<string>();
   const badReview = new Set<string>();
   let at = epoch;
@@ -231,16 +233,20 @@ export async function fixture(t: TestContext) {
           return send({ errors: [{ type: "RATE_LIMITED", message: "secondary rate limit fixture" }] }, 200, { "retry-after": "130" });
         }
         const errors: object[] = [];
+        const requestsMergeability = /\bmergeable\b/.test(query);
         const result = ids.map((id, i) => {
           if (hidden.has(id)) { errors.push({ path: ["nodes", i], type: "FORBIDDEN", message: "access lost" }); return null; }
           const item = nums(id);
           const timeline = item.timeline.filter(node => Date.parse(String(node.submittedAt ?? node.createdAt)) >= Date.parse(String(v.since)));
           if (badTimeline.has(id)) errors.push({ path: ["nodes", i, "timelineItems"], type: "INTERNAL", message: "timeline unavailable" });
+          if (requestsMergeability && badMergeability.has(id)) errors.push({ path: ["nodes", i, "mergeable"], type: "INTERNAL", message: "mergeability unavailable" });
           return { id, __typename: item.kind, state: item.state, closedAt: item.closedAt, mergedAt: item.mergedAt,
             timelineItems: badTimeline.has(id) ? null : connection(timeline, Number(v.after ?? 0), 20),
-            ...(item.kind === "PullRequest" && { headRefOid: item.head, commits: { nodes: [{ commit: {
-              oid: item.head, id: `commit-${item.number}`, statusCheckRollup: { contexts: contexts(item) },
-            } }] } }),
+            ...(item.kind === "PullRequest" && {
+              mergeable: requestsMergeability ? item.mergeable : undefined, headRefOid: item.head, commits: { nodes: [{ commit: {
+                oid: item.head, id: `commit-${item.number}`, statusCheckRollup: { contexts: contexts(item) },
+              } }] },
+            }),
           };
         });
         return data({ nodes: result }, errors);
@@ -270,7 +276,7 @@ export async function fixture(t: TestContext) {
   }
 
   return {
-    dir, env, cli, json, status, waitForStop, target, commit, hidden, badTimeline, badCheckPage, badCommitPage, badReview, requestLog,
+    dir, env, cli, json, status, waitForStop, target, commit, hidden, badTimeline, badMergeability, badCheckPage, badCommitPage, badReview, requestLog,
     get now() { return at; }, get notModified() { return restNotModified; },
     setUnavailable(value: boolean) { unavailable = value; }, setActor(value: string) { actor = value; },
     throttleNext() { throttle = true; },

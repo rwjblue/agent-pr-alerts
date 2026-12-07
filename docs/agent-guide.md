@@ -3,7 +3,7 @@
 **Bring PR feedback back to the chat that knows the change.** When the user
 asks you to watch a GitHub PR, issue, or commit, register it and move on. The local
 service polls GitHub without using model turns and queues new reviews,
-comments, CI failures, and state changes in the chat's inbox.
+comments, CI failures, merge conflicts, and state changes in the chat's inbox.
 
 When an Agent PR Alerts turn starts, read the chat's inbox and continue the
 work the operator asked for. For example, if asked to open a PR and fix failing
@@ -48,6 +48,12 @@ or closes, or an issue closes. Use `--ttl 2d` to shorten a watch,
 After opening a PR or issue, register the exact URL returned by the successful
 create operation when the operator's instructions call for tracking it (including
 standing instructions to stay on top of CI or reviews). Don't register incidental links.
+
+Default PR watches alert when GitHub first confirms a merge conflict on the
+open PR, even if the conflict already exists when polling starts. For a
+conflict-only CLI watch, use `--events conflicts`. An unknown or pending
+mergeability result is not a reason to report a conflict or claim it cleared.
+A conflict alert does not authorize resolving it or pushing a fix.
 
 For commit CI, pass the GitHub commit URL or `OWNER/REPO@FULL_SHA` to the same
 watch command or tool. Use the exact 40-character SHA and known repository;

@@ -13,7 +13,10 @@ The native CLI is installed separately. Keep it on Pi's PATH or set
 `/agent-pr-alerts watch https://github.com/OWNER/REPO/pull/42` in a saved Pi
 chat. Use a commit URL for commit CI, or append `--merge-commit` to watch an
 already-merged PR's landing commit. Use CLI 0.1.3 or later for commit watches
-and for wake, which requires `events snapshot`.
+and for wake, which requires `events snapshot`. Default PR watches also
+receive confirmed merge conflicts with a CLI that supports them. If an older
+daemon is still running after a CLI upgrade, run `agent-pr-alerts service stop`
+and `agent-pr-alerts service start` with the updated CLI.
 
 Each watch in an open saved chat is active. Pi waits while a turn, queued
 message, editor draft, or prompt dialog is active. Stopping a turn pauses
