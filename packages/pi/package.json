@@ -1,9 +1,11 @@
 {
   "name": "@rwjblue/pi-agent-pr-alerts",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Watch GitHub PRs and issues in the Pi chat that registered them",
   "type": "module",
-  "keywords": ["pi-package"],
+  "keywords": [
+    "pi-package"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/rwjblue/agent-pr-alerts.git",
@@ -13,18 +15,26 @@
     "access": "public",
     "registry": "https://registry.npmjs.org"
   },
-  "files": ["dist/"],
+  "files": [
+    "dist/"
+  ],
   "scripts": {
     "prepack": "mise run release:build-pi"
   },
-  "engines": { "node": ">=22.19.0" },
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "typebox": "*"
   },
   "pi": {
-    "extensions": ["./dist/index.js"],
-    "skills": ["./dist/skills"],
+    "extensions": [
+      "./dist/index.js"
+    ],
+    "skills": [
+      "./dist/skills"
+    ],
     "changelogPath": "./dist/CHANGELOG.md"
   }
 }
