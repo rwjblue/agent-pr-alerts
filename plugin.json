@@ -1,0 +1,6 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "agent-pr-alerts",
+  "version": "0.1.0",
+  "description": "Watch GitHub pull requests and issues, then read feedback from a named local inbox."
+}

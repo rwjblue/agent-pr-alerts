@@ -90,6 +90,11 @@ chat or start turns. You can use it without enabling Copilot. The same VSIX
 has a [Cursor editor compatibility preview](packages/vscode/README.md#cursor-editor-compatibility-preview),
 not an integration with Cursor's agent chat or CLI.
 
+## GitHub Copilot CLI (pull)
+
+The [native Copilot CLI plugin](docs/copilot-cli.md) installs the shared
+skill for named-inbox watch and read operations. It does not wake the CLI.
+
 ## Other coding agents
 
 Install the portable skill from the binary. No Node.js, GitHub credentials,

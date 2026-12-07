@@ -1,0 +1,7 @@
+{
+  "name": "agent-pr-alerts-copilot",
+  "owner": { "name": "rwjblue" },
+  "plugins": [
+    { "name": "agent-pr-alerts", "source": "./", "description": "Pull GitHub PR and issue feedback from the local Agent PR Alerts inbox." }
+  ]
+}
