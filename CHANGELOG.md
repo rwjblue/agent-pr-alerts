@@ -7,6 +7,9 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- See PR alerts and manage a named inbox from a local VS Code window.
+  ([#13](https://github.com/rwjblue/agent-pr-alerts/pull/13))
+
 - See unread alerts for the displayed Codex thread in the
   experimental CLI status line.
   ([#12](https://github.com/rwjblue/agent-pr-alerts/pull/12))

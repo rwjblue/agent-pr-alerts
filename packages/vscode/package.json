@@ -1,0 +1,25 @@
+{
+  "name": "agent-pr-alerts",
+  "displayName": "Agent PR Alerts",
+  "description": "Passive GitHub PR and issue notices in a local editor window.",
+  "publisher": "rwjblue",
+  "version": "0.1.0",
+  "repository": "https://github.com/rwjblue/agent-pr-alerts",
+  "engines": { "vscode": "^1.96.0" },
+  "main": "./extension.cjs",
+  "extensionKind": ["ui"],
+  "activationEvents": ["onStartupFinished"],
+  "capabilities": {
+    "virtualWorkspaces": false,
+    "untrustedWorkspaces": { "supported": true }
+  },
+  "contributes": {
+    "commands": [
+      { "command": "prAlerts.bind", "title": "PR Alerts: Select Window Inbox" },
+      { "command": "prAlerts.watch", "title": "PR Alerts: Watch a PR or Issue" },
+      { "command": "prAlerts.inbox", "title": "PR Alerts: Open Inbox" },
+      { "command": "prAlerts.unwatch", "title": "PR Alerts: Stop a Watch" },
+      { "command": "prAlerts.disconnect", "title": "PR Alerts: Disconnect Window Inbox" }
+    ]
+  }
+}

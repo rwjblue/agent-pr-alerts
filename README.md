@@ -82,6 +82,12 @@ The [Codex MCP status-line provider](packages/codex/README.md) shows unread
 counts for the displayed saved thread without starting a model turn. It is
 separate from the portable skill and does not support wake or Desktop.
 
+## VS Code (window notices)
+
+The [local VSIX](packages/vscode/README.md) shows a count and toast in a desktop
+window for a named inbox you select. It does not attach to the focused Copilot
+chat or start turns. You can use it without enabling Copilot.
+
 ## Other coding agents
 
 Install the portable skill from the binary. No Node.js, GitHub credentials,
