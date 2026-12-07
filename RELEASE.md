@@ -56,6 +56,31 @@ fixed. Skip internal changes.
    `pi install npm:@rwjblue/pi-agent-pr-alerts@X.Y.Z` in a clean profile. If
    not selected, check that the npm job skipped and npm `latest` did not move.
 
+## Verify packaged upgrades
+
+Check the **packaged-upgrade** jobs on macOS arm64 and Linux x64 before tagging.
+CI builds synthetic managed releases (not the published pre-baseline releases)
+and replaces a running installation in a disposable profile, first without a
+schema change and then with a test-only migration. It checks watches, inbox
+history, acknowledgement, and the migration backup through the packaged CLI
+and its recovery artifact. No GitHub credentials or manually managed Linux
+machine are needed.
+
+To run the same check on a supported machine:
+
+```sh
+archives="$(mktemp -d)"
+mise run release:stage-upgrade-fixtures "$archives"
+mise run release:accept-upgrade "$archives/a.tar.gz" "$archives/b.tar.gz" 2 2
+mise run release:accept-upgrade "$archives/b.tar.gz" "$archives/c.tar.gz" 2 3
+```
+
+The acceptance task also takes two already-staged, trusted managed release
+archives and their expected SQLite schema versions. It doesn't build anything.
+The setup seeds a local inbox while the first service is stopped and schedules
+polls in the future; the upgrade and inbox checks don't contact GitHub. Keep
+the synthetic archives out of release staging and delete them afterward.
+
 ## Recover a failed release
 
 Retry the failed jobs on the same tag with the original checked artifacts
