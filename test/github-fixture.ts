@@ -81,6 +81,7 @@ export async function fixture(t: TestContext) {
   const targets = new Map<number, Target>();
   const repositories = new Map<string, Map<string, Commit>>();
   const badCommitPage = new Set<string>();
+  const heldResolves = new Map<number, Promise<void>>();
   const requestLog: Array<{ query: string; at: number; ids: string[] }> = [];
   const hidden = new Set<string>();
   const badTimeline = new Set<string>();
@@ -189,6 +190,7 @@ export async function fixture(t: TestContext) {
       case "Identity": return unavailable ? send({ message: "Bad credentials" }, 401) : data({ viewer: { id: actor } });
       case "Resolve": {
         const item = target(Number(v.number));
+        await heldResolves.get(item.number);
         const repository = { name: "demo", owner: { login: "acme" } };
         return data({ repository: { issueOrPullRequest: { __typename: item.kind, id: item.id, number: item.number, repository,
           ...(v.merge === true && item.kind === "PullRequest" && {
@@ -280,6 +282,11 @@ export async function fixture(t: TestContext) {
     get now() { return at; }, get notModified() { return restNotModified; },
     setUnavailable(value: boolean) { unavailable = value; }, setActor(value: string) { actor = value; },
     throttleNext() { throttle = true; },
+    holdResolve(number: number) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      heldResolves.set(number, promise);
+      return () => { heldResolves.delete(number); resolve(); };
+    },
     async time(value: number) {
       at = value;
       await writeFile(`${clock}.tmp`, String(value));

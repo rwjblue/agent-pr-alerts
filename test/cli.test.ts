@@ -265,6 +265,7 @@ test("authentication, explicit stop, stale socket, and rate-limit retry", timed,
   process.kill(status.pid, "SIGKILL");
   await f.waitForStop();
   const resumed = await f.json<{ pid: number }>("service", "start");
+  assert(Number.isSafeInteger(resumed.pid) && resumed.pid > 0);
   assert.notEqual(resumed.pid, status.pid);
   f.throttleNext();
   await f.time(epoch + 31);

@@ -5,12 +5,82 @@ use serde_json::Value;
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const VERSION: u16 = 1;
+// Application framing changed at the managed baseline. Control evolves separately.
+pub const VERSION: u16 = 2;
+pub const CONTROL_VERSION: u16 = 1;
+pub const DRAIN_GRACE: Duration = Duration::from_millis(150);
 const MAX_FRAME: usize = 4 * 1024 * 1024;
+
+pub fn generation() -> i64 {
+    #[cfg(debug_assertions)]
+    if let Ok(value) = std::env::var("AGENT_PR_ALERTS_TEST_GENERATION")
+        && let Ok(value) = value.parse::<u32>()
+        && value != 0
+    {
+        return i64::from(value);
+    }
+    let major: u16 = env!("CARGO_PKG_VERSION_MAJOR")
+        .parse()
+        .expect("release major");
+    let minor: u16 = env!("CARGO_PKG_VERSION_MINOR")
+        .parse()
+        .expect("release minor");
+    let patch: u16 = env!("CARGO_PKG_VERSION_PATCH")
+        .parse()
+        .expect("release patch");
+    (i64::from(major) << 32) | (i64::from(minor) << 16) | i64::from(patch)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ControlEnvelope {
+    pub control: u16,
+    #[serde(flatten)]
+    pub request: ControlRequest,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ControlRequest {
+    Hello,
+    PrepareUpgrade {
+        instance: String,
+        target_generation: i64,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Hello {
+    pub release: String,
+    pub generation: i64,
+    pub rpc: Vec<u16>,
+    pub schema: i64,
+    pub instance: String,
+    pub pause_epoch: i64,
+    pub phase: Phase,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Ready,
+    Draining,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ControlReply {
+    Hello { hello: Hello },
+    Draining { grace_ms: u64 },
+    Drained,
+    Error { message: String },
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Envelope {
     pub version: u16,
+    pub instance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_epoch: Option<i64>,
     #[serde(flatten)]
     pub request: Request,
 }
@@ -62,6 +132,7 @@ pub enum Request {
         consumer: String,
     },
     Status,
+    Resume,
     Stop,
 }
 
@@ -71,6 +142,8 @@ pub enum Frame {
     Ok { value: Value },
     Event { delivery: Box<Delivery> },
     End,
+    NotAdmitted { message: String },
+    Updating,
     Error { message: String },
 }
 
@@ -86,10 +159,14 @@ pub async fn read<T: DeserializeOwned>(
     if bytes == 0 {
         return Ok(None);
     }
-    ensure!(
-        bytes <= max && line.last() == Some(&b'\n'),
-        "bad or oversized local protocol frame"
-    );
+    ensure!(bytes <= max, "oversized local protocol frame");
+    if line.last() != Some(&b'\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "local protocol frame was truncated",
+        )
+        .into());
+    }
     Ok(Some(
         serde_json::from_slice(&line).context("invalid local protocol JSON")?,
     ))
@@ -104,6 +181,16 @@ pub async fn send(writer: &mut (impl AsyncWrite + Unpin), frame: &impl Serialize
     bytes.push(b'\n');
     tokio::time::timeout(Duration::from_secs(5), writer.write_all(&bytes)).await??;
     Ok(())
+}
+
+pub fn transport_closed(err: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    err.downcast_ref::<std::io::Error>().is_some_and(|e| {
+        matches!(
+            e.kind(),
+            BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof
+        )
+    })
 }
 
 pub async fn response(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<Frame>> {

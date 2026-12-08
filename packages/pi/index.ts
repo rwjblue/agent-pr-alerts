@@ -115,9 +115,14 @@ export default function agentPrAlerts(pi: ExtensionAPI) {
       const args = ["events", "snapshot"];
       if (b.cursor !== undefined) args.push("--after", String(b.cursor));
       try {
-        const row = await cli<Snapshot>(args, b.consumer, AbortSignal.any([b.abort.signal, AbortSignal.timeout(6_000)]));
+        const row = await cli<Snapshot | { updating: true }>(args, b.consumer, AbortSignal.any([b.abort.signal, AbortSignal.timeout(6_000)]));
         if (!live(b)) return;
         if (epoch !== b.epoch) { schedule(b, 0); return; }
+        if (row && "updating" in row) {
+          if (row.updating !== true) throw new Error("Invalid inbox update status");
+          schedule(b);
+          return; // Keep the last committed unread count, cursor and wake lease.
+        }
         if (typeof row?.paused !== "boolean" || [row.unread, row.active_watches, row.cursor, row.new_unread].some(
           n => !Number.isSafeInteger(n) || n < 0,
         ) || row.cursor < (b.cursor ?? 0) || row.new_unread > row.unread) throw new Error("Invalid inbox snapshot");

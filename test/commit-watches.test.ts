@@ -189,7 +189,7 @@ test("commit CI paginates, handles partial results and reruns, and survives rest
 test("registering a landing watch fails closed against a daemon that only knows numbered add", timed, async () => {
   // A v1 daemon closes the connection on an unknown request discriminant.
   const dir = await mkdtemp("/tmp/apa-legacy-");
-  const received: Array<{ version: number; op: string }> = [];
+  const received: Array<{ control: number; op: string }> = [];
   const server = createServer(socket => {
     const input = createInterface({ input: socket });
     input.once("line", line => {
@@ -202,10 +202,9 @@ test("registering a landing watch fails closed against a daemon that only knows 
     await once(server, "listening");
     await assert.rejects(promisify(execFile)(cliPath, ["watch", "add", prUrl, "--merge-commit"], {
       env: { ...process.env, AGENT_PR_ALERTS_STATE_DIR: dir }, timeout: 5_000,
-    }), /service stop.*retry with the new CLI/);
-    assert.equal(received.length, 1);
-    assert.equal(received[0].version, 1);
-    assert.equal(received[0].op, "add_commit");
+    }), /does not support managed upgrades/);
+    assert(received.length >= 1);
+    assert(received.every(frame => frame.control === 1 && frame.op === "hello"), "never dispatch any application RPC to a legacy daemon");
   } finally {
     await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
     await rm(dir, { recursive: true, force: true });

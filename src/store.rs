@@ -1,8 +1,8 @@
 use crate::model::*;
-use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params, types::Type};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
 use serde::de::DeserializeOwned;
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 pub mod migrations;
 
@@ -25,34 +25,6 @@ impl<'a> Subscription<'a> {
         }
     }
 }
-
-const SCHEMA: &str = "
-CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE targets (id TEXT PRIMARY KEY, target TEXT NOT NULL, generation INTEGER NOT NULL, poll TEXT NOT NULL);
-CREATE TABLE aliases (name TEXT NOT NULL, target_id TEXT NOT NULL REFERENCES targets(id) ON DELETE CASCADE, PRIMARY KEY (name, target_id));
-CREATE TABLE watches (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    target_id TEXT NOT NULL REFERENCES targets(id), consumer TEXT NOT NULL,
-    registered INTEGER NOT NULL, expires INTEGER NOT NULL, until_rule TEXT NOT NULL, groups TEXT NOT NULL,
-    reason TEXT, cutoff INTEGER, drain_until INTEGER, ended INTEGER, incomplete INTEGER NOT NULL DEFAULT 0
-);
-CREATE UNIQUE INDEX active_watch ON watches (target_id, consumer) WHERE ended IS NULL;
-CREATE INDEX watch_consumer ON watches (consumer, ended, expires);
-CREATE INDEX watch_target ON watches (target_id, ended, expires);
-CREATE TABLE events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    target_id TEXT NOT NULL REFERENCES targets(id), key TEXT NOT NULL, observed INTEGER NOT NULL,
-    fact TEXT NOT NULL, UNIQUE (target_id, key)
-);
-CREATE INDEX event_retention ON events (observed);
-CREATE TABLE deliveries (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    watch_id INTEGER NOT NULL REFERENCES watches(id), event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
-    consumer TEXT NOT NULL, acked INTEGER, UNIQUE (watch_id, event_id)
-);
-CREATE INDEX pending_deliveries ON deliveries (consumer, id) WHERE acked IS NULL;
-PRAGMA user_version=1;
-";
 
 fn json<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
     serde_json::from_str(&row.get::<_, String>(index)?)
@@ -113,37 +85,35 @@ fn delivery(row: &Row<'_>) -> rusqlite::Result<(Delivery, Option<String>)> {
 }
 
 impl Store {
+    #[cfg(test)]
     pub fn open(path: &Path) -> Result<Self> {
-        let mut db = Connection::open(path).context("open watch database")?;
-        db.busy_timeout(Duration::from_secs(3))?;
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
-        match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
-            0 => {
-                let tx = db.transaction()?;
-                tx.execute_batch(SCHEMA)?;
-                tx.commit()?;
-            }
-            1 => (),
-            v => bail!("unsupported watch database version {v}"),
-        }
-        Ok(Self(db))
+        let path = path
+            .parent()
+            .context("no test database directory")?
+            .canonicalize()?
+            .join(path.file_name().context("no test database name")?);
+        Self::open_managed(&path, crate::protocol::generation())
     }
 
-    pub(crate) fn open_snapshot(path: &Path) -> Result<Option<Self>> {
-        let db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .context("open watch database for a read-only snapshot")?;
-        db.busy_timeout(Duration::from_secs(2))?;
-        match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
-            // The daemon can create the file just before it commits the schema.
-            0 => Ok(None),
-            1 => Ok(Some(Self(db))),
-            v => bail!("unsupported watch database version {v}"),
-        }
+    pub(crate) fn open_managed(path: &Path, generation: i64) -> Result<Self> {
+        Ok(Self(migrations::open(path, generation)?))
+    }
+
+    pub(crate) fn control(&self) -> Result<migrations::Control> {
+        Ok(migrations::control(&self.0)?)
+    }
+
+    pub(crate) fn set_pause(&self, paused: bool) -> Result<migrations::Control> {
+        Ok(migrations::set_pause(&self.0, paused)?)
+    }
+
+    pub(crate) fn read_snapshot(
+        db: Connection,
+        to: &str,
+        at: i64,
+        after: Option<i64>,
+    ) -> Result<InboxSnapshot> {
+        Self(db).snapshot(to, at, after)
     }
 
     pub fn bind_actor(&mut self, actor: &str) -> Result<()> {
@@ -356,6 +326,11 @@ impl Store {
         );
         // Counts and the cursor must describe the same read, even if a poll commits in between.
         let tx = self.0.unchecked_transaction()?;
+        ensure!(
+            migrations::version(&tx)? == migrations::SCHEMA,
+            "unsupported snapshot schema"
+        );
+        let paused = migrations::control(&tx)?.paused;
         let (unread, latest): (i64, i64) = tx.query_row(
             "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM deliveries WHERE consumer=?1 AND acked IS NULL",
             [to],
@@ -376,7 +351,7 @@ impl Store {
             active_watches,
             cursor: latest.max(after.unwrap_or_default()),
             new_unread,
-            paused: false,
+            paused,
         })
     }
 
