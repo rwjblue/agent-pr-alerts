@@ -11,6 +11,10 @@ Versions follow [Semantic Versioning](https://semver.org/).
   `--events all` to explicitly choose all supported groups for the target.
   ([#29](https://github.com/rwjblue/agent-pr-alerts/pull/29))
 
+- Re-add a watch with `--events` to change which alerts it delivers without
+  restarting the watch or losing any existing alerts.
+  ([#30](https://github.com/rwjblue/agent-pr-alerts/pull/30))
+
 - Use `watch add --script /absolute/path/to/callback` to run a local script
   when an alert arrives, even after closing the terminal. Alerts that can't
   be handed off stay unread in the script's inbox.
@@ -32,9 +36,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- Get an error if a watch can't deliver a requested event group, or if you
-  try to change the filter on an active watch by adding it again. Remove and
-  re-add the watch to change its filter.
+- Get an error if a watch can't deliver a requested event group, such as
+  `ci` on an issue.
   ([#29](https://github.com/rwjblue/agent-pr-alerts/pull/29))
 
 ## [0.1.3] - 2026-12-07

@@ -246,8 +246,10 @@ agent-pr-alerts watch add 'https://github.com/OWNER/REPO/pull/42' --consumer tri
 
 Use comma-separated groups or `--events all` by itself for the defaults in the
 table. Unsupported groups are rejected: an issue, for example, can't watch CI.
-`watch list` shows your watch's effective groups. Filters don't change when a
-watch ends: a CI-only PR watch still ends when the PR merges or closes by default.
+Run `watch add` again for the same target and recipient with `--events` to
+replace its filter, or with `--events all` to restore the defaults. This changes
+new deliveries without replaying or removing past alerts. Without `--events`,
+an existing watch keeps its filter. `watch list` shows its effective groups.
 
 <details>
 <summary>Manage watches and acknowledge alerts</summary>
@@ -263,8 +265,8 @@ agent-pr-alerts watch remove 'OWNER/REPO#42' --consumer trial
 - Use `--until merged` to keep watching a PR after an unmerged close, or
   `--until expiry` to ignore terminal states. Seven days is also the maximum.
   Requests for changes and marking a PR ready for review don't stop watches.
-  Re-adding an active watch keeps its lifetime and filters. To change its
-  groups, remove and re-add the watch or use a different recipient.
+  Re-adding an active watch doesn't renew it or change its stop rule, even if
+  you set a new event filter.
 - `events follow --consumer trial` streams pending and live deliveries as JSON
   Lines and exits when the consumer has no more watches. Ctrl-C stops the
   viewer, not the watch. Unacknowledged deliveries can replay with the same

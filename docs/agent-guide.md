@@ -59,12 +59,13 @@ Watches receive these event groups by default:
 | Issue | `comments`, `state` |
 | Exact commit or landing commit | `ci` |
 
-Only pass a filter when the operator wants a narrower watch. For PR CI only,
-use `events: ["ci"]` with `agent_pr_watch`, or `--events ci` with `watch add`.
-`--events all` is the explicit form of the target's defaults; use it alone.
-Unsupported groups are errors. An existing watch keeps its filter and lifetime
-on re-add. To change the filter, remove and re-add only with the operator's
-permission, or use a separate recipient. Filters don't change stop rules.
+For PR CI only, use `events: ["ci"]` with `agent_pr_watch`, or `--events ci`
+with `watch add`. Pass an explicit filter only when the operator wants to set
+or change which alerts the watch delivers. On an active watch the new filter
+replaces the old one; omit it to keep the old one. Use `--events all` or
+`events: ["all"]` on its own to restore the defaults. Unsupported groups
+are errors. Changing the filter doesn't replay deliveries, extend the watch,
+or change its stop rule.
 
 Default PR watches alert when GitHub first confirms a merge conflict on the
 open PR, even if the conflict already exists when polling starts. An unknown

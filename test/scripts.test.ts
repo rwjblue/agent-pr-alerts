@@ -129,8 +129,11 @@ test("script watches launch only for their effective event filter", timed, async
   const defaults = await add(broad);
   assert.deepEqual(defaults.groups, ["comments", "reviews", "ci", "state", "conflicts"]);
   assert.equal((await add(broad, "--events", "all")).id, defaults.id);
-  assert.deepEqual((await add(narrow, "--events", "ci")).groups, ["ci"]);
-  await assert.rejects(add(narrow, "--events", "all"), /already uses events: ci/);
+  const first = await add(narrow, "--events", "all");
+  const filteredWatch = await add(narrow, "--events", "ci");
+  assert.equal(filteredWatch.id, first.id);
+  assert.deepEqual(filteredWatch.groups, ["ci"]);
+  assert.deepEqual((await add(narrow)).groups, ["ci"]);
   const ready = await eventually(f.status, s => s.active_watches === 2 && s.coverage[0]?.last_ok_at === epoch);
   const at = ready.coverage[0].next_poll_at;
   f.target(1).timeline = [comment(1, at - 1)];

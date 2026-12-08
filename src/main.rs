@@ -135,7 +135,7 @@ enum WatchCommand {
         /// Watch the actual landing commit of an already-merged PR instead of the PR.
         #[arg(long)]
         merge_commit: bool,
-        /// Restrict notices to these groups. Omit this flag or use `all` alone for all applicable groups.
+        /// Set the event groups for this watch. Omit to keep an existing filter or use the defaults on a new watch. Use `all` alone to reset to the defaults.
         #[arg(long, value_parser = event_filter_parser(), value_delimiter = ',')]
         events: Vec<EventFilter>,
         #[arg(long)]

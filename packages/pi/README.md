@@ -28,10 +28,10 @@ watch for other creation paths. Opting out doesn't remove existing watches.
 
 A watch gets the [default groups for its target](https://github.com/rwjblue/agent-pr-alerts#default-event-groups).
 To narrow a PR watch, append `--events ci`, or pass `events: ["ci"]` to
-`agent_pr_watch`. Use `all` by itself to explicitly request the defaults with
-an up-to-date CLI. Auto-watch always uses defaults for new watches.
-Re-adding an active watch keeps its filter and lifetime; unwatch and add it
-again to change what it delivers.
+`agent_pr_watch`. With an up-to-date CLI, re-add an active watch with a filter
+to change what it delivers, or use `all` by itself to restore the defaults.
+Omit the filter to keep the current groups. The watch's expiry and existing
+alerts stay the same. Auto-watch uses defaults for new watches.
 
 Each watch in an open saved chat is active. Pi waits while a turn, queued
 message, editor draft, or prompt dialog is active. Stopping a turn pauses
