@@ -61,7 +61,7 @@ try {
     command("cargo", ["build", "--locked", "--manifest-path", join(source, "Cargo.toml"), "--target-dir", target]);
     console.log(`Candidate Pi + published CLI ${version} (debug behavioral check)`);
     runPiFixtures(candidate, join(target, "debug", "agent-pr-alerts"),
-      compareVersions(version, minimumCommitWatchCli) < 0 ? "older-cli" : "all");
+      compareVersions(version, minimumCommitWatchCli) < 0 ? "older-cli" : "historical");
   }
 } finally {
   rmSync(scratch, { recursive: true, force: true });

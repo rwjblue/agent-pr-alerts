@@ -12,7 +12,7 @@ export function installPi(tarball: string, scratch: string) {
   return realpathSync(join(scratch, "node_modules", piPackage));
 }
 
-export function runPiFixtures(installed: string, cli: string, coverage: "all" | "numbered" | "older-cli") {
+export function runPiFixtures(installed: string, cli: string, coverage: "all" | "historical" | "numbered" | "older-cli") {
   const manifest = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
   const entry = resolve(installed, manifest.pi.extensions[0]);
   assert.ok(entry.startsWith(installed + "/"), "Packaged Pi entry must be inside the package.");
@@ -23,7 +23,7 @@ export function runPiFixtures(installed: string, cli: string, coverage: "all" | 
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
-  const patterns = coverage === "all" ? [] : [`--test-name-pattern=${coverage === "older-cli"
+  const patterns = coverage === "all" || coverage === "historical" ? [] : [`--test-name-pattern=${coverage === "older-cli"
     ? "Pi can register, read, and acknowledge a numbered watch|Pi explains an older CLI"
     : "Pi can register, read, and acknowledge a numbered watch"}`];
   execFileSync(process.execPath, ["--test", ...patterns, "test/pi.test.ts"], {
@@ -33,6 +33,7 @@ export function runPiFixtures(installed: string, cli: string, coverage: "all" | 
       AGENT_PR_ALERTS_PI_ENTRY: entry,
       AGENT_PR_ALERTS_TEST_BIN: cli,
       AGENT_PR_ALERTS_TEST_OLDER_CLI: coverage === "older-cli" ? "1" : "",
+      AGENT_PR_ALERTS_TEST_HISTORICAL_CLI: coverage === "historical" ? "1" : "",
     },
   });
 }

@@ -13,6 +13,7 @@ import { cliPath, comment, epoch, eventually, fixture, iso, type Delivery } from
 const exec = promisify(execFile);
 const timed = { timeout: 35_000 };
 const watchTarget = "acme/demo#1";
+const watchUrl = "https://github.com/acme/demo/pull/1";
 
 function records(path: string): Delivery[] {
   if (!existsSync(path)) return [];
@@ -149,8 +150,7 @@ test("script watch dispatches a final PR merge alert before the service idles", 
   const seen = join(f.dir, "terminal.jsonl");
   await writeFile(path, `#!/bin/sh\n/bin/cat >> '${seen}'\n`, { mode: 0o700 });
   await f.cli("watch", "add", "acme/demo#1", "--script", path);
-  const ready = await eventually(f.status, s => s.coverage[0]?.last_ok_at === epoch);
-  const at = ready.coverage[0].next_poll_at;
+  const { next_poll_at: at } = await f.waitForPoll(watchUrl);
   const item = f.target(1);
   item.state = "MERGED";
   item.mergedAt = iso(at - 1);
@@ -178,23 +178,24 @@ while [ ! -e '${release}' ] && [ "$i" -lt 200 ]; do
 done
 printf done > '${done}'
 `, { mode: 0o700 });
-  const daemon = spawn(cliPath, ["service", "run"], { env: f.env, detached: true, stdio: "ignore" });
+  const daemon = f.trackChild(spawn(cliPath, ["service", "run"], { env: f.env, detached: true, stdio: "ignore" }));
   const exit = once(daemon, "exit");
+  void exit.catch(() => {});
   try {
-    await eventually(f.status, s => s.pid === daemon.pid);
+    await f.waitForDaemonReady({ child: daemon });
     await f.cli("watch", "add", watchTarget, "--script", path);
-    const ready = await eventually(f.status, s => s.coverage[0]?.last_ok_at === epoch);
+    const polled = await f.waitForPoll(watchUrl);
     f.target(1).timeline = [comment(1, epoch + 1)];
-    await f.time(ready.coverage[0].next_poll_at);
+    await f.time(polled.next_poll_at);
     await eventually(() => existsSync(started), Boolean);
     assert(daemon.pid);
     process.kill(-daemon.pid, "SIGINT");
     assert.deepEqual(await exit, [0, null]);
+    await assert.rejects(f.waitForDaemonReady({ child: daemon }), /Foreground daemon exited before readiness \(code 0, signal null\)/);
     assert.equal(existsSync(done), false);
     await writeFile(release, "");
     await eventually(() => existsSync(done), Boolean);
   } finally {
-    daemon.kill();
     await writeFile(release, "");
   }
 });

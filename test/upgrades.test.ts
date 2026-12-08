@@ -9,12 +9,11 @@ import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { promisify } from "node:util";
-import { cliPath, comment, epoch, eventually, fixture, type Delivery } from "./github-fixture.ts";
+import { cliPath, comment, epoch, eventually, fixture, type Delivery, type Hello, type ServiceStatus } from "./github-fixture.ts";
 
 const exec = promisify(execFile);
 const timed = { timeout: 20_000 };
-type Hello = { pause_epoch: number; generation: number; instance: string; phase: string; release: string; schema: number; rpc: number[] };
-type Report = { installed: Hello; serving: Hello | null; pid?: number; running: boolean; explicitly_stopped: boolean };
+const prUrl = "https://github.com/acme/demo/pull/1";
 
 function withGeneration(env: NodeJS.ProcessEnv, generation: number, bin = cliPath) {
   return async (...args: string[]) => JSON.parse((await exec(bin, args, {
@@ -38,54 +37,59 @@ async function control(dir: string, request: object) {
 
 test("concurrent replacements share the launch gate and keep inbox and poll state after A's binary is unlinked", timed, async t => {
   const f = await fixture(t);
-  const { installed } = await f.json<Report>("service", "status");
+  const { installed } = await f.serviceStatus();
   const aGen = installed.generation + 10;
   const bGen = installed.generation + 20;
   const a = withGeneration(f.env, aGen);
   const barrier = join(f.dir, "barrier");
   await mkdir(barrier);
+  f.beforeStop(async () => {
+    await writeFile(join(barrier, "prepare"), "");
+    await writeFile(join(barrier, "late"), "");
+  });
   const gated = { ...f.env, AGENT_PR_ALERTS_TEST_LAUNCH_BARRIER: barrier };
   const b = withGeneration(gated, bGen);
   const discardedBin = join(f.dir, "old-alerts");
   await copyFile(cliPath, discardedBin);
-  const old = spawn(discardedBin, ["service", "run"], {
+  const old = f.trackChild(spawn(discardedBin, ["service", "run"], {
     env: { ...f.env, AGENT_PR_ALERTS_TEST_GENERATION: String(aGen) }, stdio: "ignore",
-  });
+  }));
   const exited = once(old, "exit");
-  t.after(() => { old.kill(); });
-  const report = (cli = b): Promise<Report> => cli("service", "status", "--json");
-  await eventually(() => report(a), s => s.serving?.generation === aGen);
+  void exited.catch(() => {});
+  const report = (cli = b): Promise<ServiceStatus> => cli("service", "status", "--json");
+  const { serving: oldHello } = await f.waitForDaemonReady({ generation: aGen, child: old });
   const consumer = "regression";
   const add = (cli: typeof b, pr: number, key: string) => cli("watch", "add", `acme/demo#${pr}`, "--consumer", key, "--json");
   const registered = await add(a, 1, consumer);
-  const ready = await eventually(f.status, s => s.coverage[0]?.last_ok_at === epoch);
-  const oldHello = (await report()).serving!;
+  const polled = await f.waitForPoll(prUrl);
+  await assert.rejects(f.waitForDaemonReady({ generation: bGen, timeout: 500 }), /Timed out waiting for daemon ready.*last value/);
   assert.equal((await report()).installed.generation, bGen);
   assert.equal(oldHello.generation, aGen, "diagnostics must not initiate an upgrade");
   assert.equal((await control(f.dir, { op: "prepare_upgrade", instance: "wrong", target_generation: bGen })).type, "error");
   assert.equal((await control(f.dir, { op: "prepare_upgrade", instance: oldHello.instance, target_generation: aGen })).type, "error");
   f.target(1).timeline = [comment(1, epoch + 1), comment(2, epoch + 2)];
-  await f.time(ready.coverage[0].next_poll_at);
+  await f.time(polled.next_poll_at);
   const deliveries = await eventually(() => f.inbox(consumer), rows => rows.length === 2);
   const checkpoint = (await f.status()).coverage.find(row => row.target.endsWith("/pull/1"));
   assert(checkpoint && checkpoint.last_ok_at !== null);
   const due = checkpoint.next_poll_at;
   await a("events", "ack", String(deliveries[0].id), "--consumer", consumer, "--json");
-  const follower = spawn(cliPath, ["events", "follow", "--consumer", consumer], {
+  const follower = f.trackChild(spawn(cliPath, ["events", "follow", "--consumer", consumer], {
     env: { ...f.env, AGENT_PR_ALERTS_TEST_GENERATION: String(aGen) }, stdio: ["ignore", "pipe", "pipe"],
-  });
-  t.after(() => { follower.kill(); });
+  }));
   const replay: Delivery[] = [];
   createInterface({ input: follower.stdout }).on("line", line => replay.push(JSON.parse(line)));
   await eventually(() => replay, rows => rows[0]?.id === deliveries[1].id);
 
   // Hold an admitted GitHub request past A's watchdog deadline.
   const release = f.holdResolve(99);
-  t.after(release);
+  f.beforeStop(release);
   const stalled = assert.rejects(add(a, 99, "stalled"), /outcome unknown after dispatch/);
+  void stalled.catch(() => {});
   await eventually(() => f.requestLog.filter(row => row.query === "Resolve").length, n => n === 2);
   await unlink(discardedBin);
   const updates = [add(b, 2, "new-1"), add(b, 3, "new-2")];
+  f.beforeStop(async () => { await Promise.allSettled(updates); });
   // Attach handlers immediately; any CLI timing out must fail this test.
   const firstTwo = Promise.all(updates);
   void firstTwo.catch(() => {});
@@ -94,6 +98,8 @@ test("concurrent replacements share the launch gate and keep inbox and poll stat
   await eventually(() => existsSync(join(barrier, "draining")), Boolean);
   const late = withGeneration({ ...gated, AGENT_PR_ALERTS_TEST_LATE_CALLER: "yes" }, bGen);
   const third = add(late, 4, "new-3");
+  void third.catch(() => {});
+  f.beforeStop(async () => { await Promise.allSettled([third]); });
   f.target(1).timeline.push(comment(3, checkpoint.last_ok_at + 1));
   await f.time(due); // The replacement starts with work already due.
   const [newWatches] = await Promise.all([firstTwo, third]);
@@ -101,9 +107,7 @@ test("concurrent replacements share the launch gate and keep inbox and poll stat
   assert.deepEqual(await exited, [75, null]);
   await stalled;
   release();
-  const replacement = (await report()).serving!;
-  assert.equal(replacement.generation, bGen);
-  assert.notEqual(replacement.instance, oldHello.instance);
+  const { serving: replacement } = await f.waitForDaemonReady({ generation: bGen, previousInstance: oldHello.instance });
   assert.equal((await report(a)).serving?.instance, replacement.instance);
   const [watch] = await a("watch", "list", "--consumer", consumer, "--json");
   assert.equal(watch.id, registered.id);
@@ -129,36 +133,43 @@ test("concurrent replacements share the launch gate and keep inbox and poll stat
 
 test("a detached replacement keeps the gate when its caller exits, without dispatching parked requests", timed, async t => {
   const f = await fixture(t);
-  const a = withGeneration(f.env, 10);
-  const delayed = { ...f.env, AGENT_PR_ALERTS_TEST_STARTUP_DELAY_MS: "1250" };
-  const b = withGeneration(delayed, 20);
-  await a("watch", "add", "acme/demo#1", "--consumer", "original", "--json");
-  const polled = await eventually(f.status, s => s.coverage[0]?.last_ok_at === epoch);
+  const { installed } = await f.serviceStatus();
+  const gate = await f.startupGate();
+  const bGen = installed.generation + 1;
+  const replacementEnv = { ...f.env, ...gate.env, AGENT_PR_ALERTS_TEST_GENERATION: String(bGen) };
+  const b = withGeneration(replacementEnv, bGen);
+  await f.add(1, "original");
+  const { serving: old } = await f.waitForDaemonReady();
+  const polled = await f.waitForPoll(prUrl);
   f.target(1).timeline = [comment(1, epoch + 1)];
-  await f.time(polled.coverage[0].next_poll_at);
-  const follower = spawn(cliPath, ["events", "follow", "--consumer", "original"], {
-    env: { ...f.env, AGENT_PR_ALERTS_TEST_GENERATION: "10" }, stdio: ["ignore", "pipe", "pipe"],
-  });
-  t.after(() => { follower.kill(); });
+  await f.time(polled.next_poll_at);
+  const follower = f.trackChild(spawn(cliPath, ["events", "follow", "--consumer", "original"], {
+    env: f.env, stdio: ["ignore", "pipe", "pipe"],
+  }));
   const received: Delivery[] = [];
   createInterface({ input: follower.stdout }).on("line", line => received.push(JSON.parse(line)));
   await eventually(() => received, rows => rows.length === 1);
-  const caller = spawn(cliPath, ["watch", "add", "acme/demo#2", "--consumer", "cancelled", "--json"], {
-    env: { ...delayed, AGENT_PR_ALERTS_TEST_GENERATION: "20" }, stdio: "ignore",
-  });
+  const caller = f.trackChild(spawn(cliPath, ["watch", "add", "acme/demo#2", "--consumer", "cancelled", "--json"], {
+    env: { ...replacementEnv, AGENT_PR_ALERTS_TEST_KILL_STARTUP_CALLER: "1" }, stdio: "ignore",
+  }));
   const exited = once(caller, "exit");
-  t.after(() => { caller.kill(); });
-  await eventually(f.status, s => !s.running, 2_000);
-  assert(caller.kill("SIGKILL"));
-  assert.deepEqual(await exited, [null, "SIGKILL"]);
+  void exited.catch(() => {});
+  let instance: string;
+  try {
+    instance = await gate.entered();
+    assert(caller.kill("SIGKILL"));
+    assert.deepEqual(await exited, [null, "SIGKILL"]);
 
-  const started = performance.now();
-  const snapshot = b("events", "snapshot", "--consumer", "original");
-  await assert.rejects(b("watch", "add", "acme/demo#3", "--consumer", "timed-out", "--json"), /request was not sent/);
-  assert(performance.now() - started < 1_100, "readiness deadline should not wait for the slow replacement");
-  assert.deepEqual(await snapshot, { updating: true });
-  const active = await eventually(() => b("service", "status", "--json") as Promise<Report>, s => s.serving?.generation === 20);
-  assert(active.running);
+    // Both calls must finish with their own readiness outcome before B can serve.
+    const [snapshot] = await Promise.all([
+      b("events", "snapshot", "--consumer", "original"),
+      assert.rejects(b("watch", "add", "acme/demo#3", "--consumer", "timed-out", "--json"), /request was not sent/),
+    ]);
+    assert.deepEqual(snapshot, { updating: true });
+  } finally {
+    await gate.release();
+  }
+  await f.waitForDaemonReady({ instance, previousInstance: old.instance, env: replacementEnv });
   assert.deepEqual(await b("watch", "list", "--consumer", "cancelled", "--json"), []);
   assert.deepEqual(await b("watch", "list", "--consumer", "timed-out", "--json"), []);
   assert.equal((await b("watch", "list", "--consumer", "original", "--json")).length, 1);

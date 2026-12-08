@@ -433,6 +433,15 @@ async fn wait_for_fixture(dir: &Path, name: &str) {
     }
 }
 
+#[cfg(debug_assertions)]
+pub(super) async fn wait_for_test_startup_gate(instance: &str) -> Result<()> {
+    if let Some(dir) = env::var_os("AGENT_PR_ALERTS_TEST_STARTUP_GATE").map(PathBuf::from) {
+        fs::write(dir.join("entered"), instance)?;
+        wait_for_fixture(&dir, "release").await;
+    }
+    Ok(())
+}
+
 pub(super) async fn replacement_lock(paths: &Paths, detached: bool) -> Result<(File, bool)> {
     if let Some(a) = hello(paths).await? {
         ensure!(

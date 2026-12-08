@@ -880,12 +880,8 @@ async fn run_owned(
         remove_file(&paths.socket)?;
     }
     #[cfg(debug_assertions)]
-    if detached
-        && let Some(ms) = env::var("AGENT_PR_ALERTS_TEST_STARTUP_DELAY_MS")
-            .ok()
-            .and_then(|ms| ms.parse::<u16>().ok())
-    {
-        sleep(Duration::from_millis(u64::from(ms))).await;
+    if replacing {
+        managed::wait_for_test_startup_gate(&instance).await?;
     }
     let store = Store::open_managed(&db_path, protocol::generation())?;
     let mut control = store.control()?;
@@ -1114,8 +1110,15 @@ async fn dispatch(
 }
 
 pub async fn request(paths: &Paths, start: Start, request: Request) -> Result<Option<Value>> {
-    let Some((_, frame)) =
-        dispatch(paths, start, request, Instant::now() + managed::WAIT, false).await?
+    let budget = managed::WAIT;
+    #[cfg(debug_assertions)]
+    let budget = if env::var_os("AGENT_PR_ALERTS_TEST_KILL_STARTUP_CALLER").is_some() {
+        // Let the test kill this caller at the gate rather than race its deadline.
+        managed::RECONNECT
+    } else {
+        budget
+    };
+    let Some((_, frame)) = dispatch(paths, start, request, Instant::now() + budget, false).await?
     else {
         return Ok(None);
     };

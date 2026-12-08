@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { writeFileSync, existsSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import sourceExtension from "../packages/pi/index.ts";
 import { createdTarget, isCommitTarget } from "../packages/pi/recognize.ts";
@@ -76,13 +77,27 @@ function harness(dir: string, id: string, entries: unknown[] = []) {
   };
 }
 
-function useFixtureEnv(t: TestContext, f: Awaited<ReturnType<typeof fixture>>) {
-  const vars = ["AGENT_PR_ALERTS_BIN", "AGENT_PR_ALERTS_STATE_DIR", "AGENT_PR_ALERTS_TEST_API", "AGENT_PR_ALERTS_TEST_CLOCK", "NO_PROXY"];
-  for (const name of vars) {
+function useFixtureEnv(t: TestContext, f: Awaited<ReturnType<typeof fixture>>, overrides: NodeJS.ProcessEnv = {}) {
+  const vars = ["AGENT_PR_ALERTS_BIN", "AGENT_PR_ALERTS_STATE_DIR", "AGENT_PR_ALERTS_TEST_API", "AGENT_PR_ALERTS_TEST_CLOCK", "NO_PROXY"] as const;
+  const values = { ...Object.fromEntries(vars.map(name => [name, f.env[name]])), ...overrides };
+  for (const [name, value] of Object.entries(values)) {
     const prior = process.env[name];
-    process.env[name] = f.env[name as keyof typeof f.env];
+    if (value === undefined) delete process.env[name]; else process.env[name] = value;
     t.after(() => { if (prior === undefined) delete process.env[name]; else process.env[name] = prior; });
   }
+}
+
+async function observeSnapshots(f: Awaited<ReturnType<typeof fixture>>) {
+  const wrapper = join(f.dir, "observe-cli");
+  const log = join(f.dir, "snapshots.jsonl");
+  const observer = fileURLToPath(new URL("./fixtures/observe-snapshots.mjs", import.meta.url));
+  const quote = (part: string) => `'${part.replaceAll("'", "'\\''")}'`;
+  const command = [process.execPath, observer, f.env.AGENT_PR_ALERTS_BIN, log].map(quote).join(" ");
+  await writeFile(log, "");
+  await writeFile(wrapper, `#!/bin/sh\nexec ${command} "$@"\n`, { mode: 0o700 });
+  type Observation = { type: "start"; args: string[] } | { type: "reply"; args: string[]; stdout: string };
+  const observations = async () => (await readFile(log, "utf8")).split("\n").slice(0, -1).map(line => JSON.parse(line) as Observation);
+  return { wrapper, observations };
 }
 
 // This is the shared contract, independent of whether this package can wake or show a badge.
@@ -208,10 +223,10 @@ test("Pi wakes and labels a PR merge conflict", { timeout: 35_000 }, async t => 
 
   f.target(1).mergeable = "MERGEABLE";
   await chat.command(`watch ${prUrl}`);
-  const ready = await eventually(f.status, s => s.coverage[0]?.last_ok_at === epoch);
+  const polled = await f.waitForPoll(prUrl);
   await eventually(() => existsSync(join(f.dir, "conflicts.jsonl.agent-pr-alerts-wake")), Boolean);
   f.target(1).mergeable = "CONFLICTING";
-  await f.time(ready.coverage[0].next_poll_at);
+  await f.time(polled.next_poll_at);
   await eventually(() => chat.turns, rows => rows.length === 1);
   assert.match((await chat.tool("agent_pr_inbox", {})).content[0].text, /merge_conflict_detected/);
   await chat.command("inbox");
@@ -219,40 +234,60 @@ test("Pi wakes and labels a PR merge conflict", { timeout: 35_000 }, async t => 
   assert.deepEqual(await f.inbox("pi:conflicts"), []);
 });
 
-test("Pi keeps its inbox cursor while the running daemon is replaced", { timeout: 20_000 }, async t => {
+test("Pi keeps its inbox cursor while the running daemon is replaced", {
+  skip: process.env.AGENT_PR_ALERTS_TEST_HISTORICAL_CLI === "1" ? "requires the checkout startup gate" : false,
+  timeout: 20_000,
+}, async t => {
   const f = await fixture(t);
-  const { installed } = await f.json<{ installed?: { generation: number } }>("service", "status");
-  if (!installed) { t.skip("historical CLI does not support managed upgrades"); return; }
-  useFixtureEnv(t, f);
+  const gate = await f.startupGate();
+  const { wrapper, observations } = await observeSnapshots(f);
+  useFixtureEnv(t, f, { ...gate.env, AGENT_PR_ALERTS_BIN: wrapper, AGENT_PR_ALERTS_TEST_GENERATION: undefined });
   const chat = harness(f.dir, "upgrade");
   chat.save();
   await f.add(1, "pi:upgrade");
-  const initial = await eventually(f.status, s => s.coverage[0]?.last_ok_at === epoch);
+  const { installed, serving: old } = await f.waitForDaemonReady();
+  const initial = await f.waitForPoll(prUrl);
   f.target(1).timeline = [comment(1, epoch + 1)];
-  await f.time(initial.coverage[0].next_poll_at);
-  await eventually(() => f.inbox("pi:upgrade"), rows => rows.length === 1);
+  await f.time(initial.next_poll_at);
+  const [existing] = await eventually(() => f.inbox("pi:upgrade"), rows => rows.length === 1);
+  const { next_poll_at: due } = await f.waitForPoll(prUrl);
   chat.emit("session_start");
-  t.after(() => { chat.emit("session_shutdown"); });
-  await eventually(() => chat.stats.get("agent-pr-alerts"), value => value === "PR alerts: 1 unread");
-  assert.equal(chat.turns.length, 0, "establish a cursor for existing backlog without waking");
-  for (const [name, value] of Object.entries({
-    AGENT_PR_ALERTS_TEST_GENERATION: String(installed.generation + 1),
-    AGENT_PR_ALERTS_TEST_STARTUP_DELAY_MS: "3000",
-  })) {
-    const prior = process.env[name];
-    process.env[name] = value;
-    t.after(() => { if (prior === undefined) delete process.env[name]; else process.env[name] = prior; });
+  try {
+    await eventually(() => chat.stats.get("agent-pr-alerts"), value => value === "PR alerts: 1 unread");
+    assert.equal(chat.turns.length, 0, "establish a cursor for existing backlog without waking");
+    const generation = installed.generation + 1;
+    process.env.AGENT_PR_ALERTS_TEST_GENERATION = String(generation);
+    const instance = await gate.entered();
+
+    // A snapshot issued by Pi must return updating. The next refresh proves
+    // Pi processed that reply, and its arguments show the cursor survived.
+    const nextRefresh = (rows: Awaited<ReturnType<typeof observations>>) => {
+      const updating = rows.findIndex(row => row.type === "reply" && JSON.parse(row.stdout).updating === true);
+      if (updating < 0) return;
+      const next = rows.slice(updating + 1).find(row => row.type === "start");
+      if (next) return [rows[updating], next];
+    };
+    const rows = await eventually(observations, rows => nextRefresh(rows) !== undefined, { condition: "Pi to retry after an updating snapshot" });
+    for (const { args } of nextRefresh(rows)!) {
+      assert(args.includes("--after"));
+      assert.equal(args[args.indexOf("--after") + 1], String(existing.id));
+    }
+    assert.equal(chat.stats.get("agent-pr-alerts"), "PR alerts: 1 unread");
+    assert.equal(chat.turns.length, 0);
+    f.target(1).timeline.push(comment(2, due));
+    await f.time(due);
+    await gate.release();
+    await f.waitForDaemonReady({ generation, instance, previousInstance: old.instance });
+    await eventually(() => ({ badge: chat.stats.get("agent-pr-alerts"), wakes: chat.turns.length }),
+      row => row.badge === "PR alerts: 2 unread" && row.wakes > 0, { condition: "Pi to show and wake for the new delivery" });
+    assert.equal(chat.turns.length, 1, "a new delivery after maintenance should still wake the same chat once");
+    const unread = await f.inbox("pi:upgrade");
+    assert.equal(unread.length, 2, "refresh never ACKs inbox deliveries");
+    assert.equal(unread[0].id, existing.id);
+  } finally {
+    chat.emit("session_shutdown");
+    await gate.release();
   }
-  const due = (await f.status()).coverage[0].next_poll_at;
-  await eventually(f.status, s => !s.running);
-  await new Promise(resolve => setTimeout(resolve, 850)); // A snapshot returned updating, but B is still initializing.
-  assert.equal(chat.stats.get("agent-pr-alerts"), "PR alerts: 1 unread");
-  assert.equal(chat.turns.length, 0);
-  f.target(1).timeline.push(comment(2, due));
-  await f.time(due);
-  await eventually(() => chat.stats.get("agent-pr-alerts"), value => value === "PR alerts: 2 unread");
-  assert.equal(chat.turns.length, 1, "a new delivery after maintenance should still wake the same chat");
-  assert.equal((await f.inbox("pi:upgrade")).length, 2, "refresh never ACKs inbox deliveries");
 });
 
 test("Pi registers a commit or landing SHA, shows commit alerts, and doesn't infer a watch from merge or push", { timeout: 35_000 }, async t => {
