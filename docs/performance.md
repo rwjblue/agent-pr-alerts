@@ -50,3 +50,48 @@ Coverage, receipts, preserved watches and unread state are checked outside
 the stopwatch. A valid over-budget summary is advisory here; this command is
 not a release gate. Large databases, busy poll/drain paths, first executable
 activation and live GitHub latency do not share these reference budgets.
+
+## Qualify a pre-release reference runner
+
+The on-demand **Happy-path performance (advisory)** workflow records samples
+on hosted Ubuntu and macOS. No PR or release workflow requires these timings.
+Do not attach a persistent personal runner to untrusted public PRs.
+
+To qualify one trusted Linux x64 reference host, use serial runs on local disk
+with no concurrent workloads. Prepare toolchains/dependencies first and make
+only loopback networking available during the benchmark. On the same named
+host, collect at least five full `--baseline .` A/A reports spanning at least
+three UTC dates. Keep all blocks; don't select the best five. Each arm needs
+p95 ≤70 ms for `startup` and `warm-add`, and ≤350 ms for `same-schema` and
+`next-schema`. The verifier matches the runner, OS, CPU, toolchain, and fixture
+version; requalify when they change materially. macOS is advisory until
+separately qualified.
+
+After the owner approves activation, run a clean 40-sample candidate report
+on that host for the exact reviewed pre-tag commit. Check it with:
+
+```sh
+mise run perf:check --report candidate.json --commit FULL_SHA \
+  --qualification aa-1.json --qualification aa-2.json --qualification aa-3.json \
+  --qualification aa-4.json --qualification aa-5.json
+```
+
+Use `--require-migration` for a schema-changing release and provide the actual
+old/new archive run in the candidate report. Review the recorded archive
+hashes before treating it as evidence for the release. The verifier consumes
+trusted reports, not untrusted PR artifacts or a self-declared approval.
+
+The strict budgets apply to the unrounded 38th value of 40 sorted valid
+samples. Up to two slow successes can remain visible without failing that
+percentile. A lost, timed-out or invalid receipt is **FAIL**, not a discarded
+sample. Missing qualification, incomplete evidence, or an independently
+documented setup or runner failure is **INCONCLUSIVE**, not PASS. If the
+runner actually failed, retain the original report and do at most one full
+rerun. Do not rerun a valid budget miss to find a faster answer. Until the
+runner and gate are approved, report performance as advisory/not qualified.
+
+For a diagnostic positive control, `perf:happy-path --slow-add` holds the
+loopback Resolve response for at least 150 ms from invocation for every
+`warm-add` trial. The watches still have to commit and return, and the timing
+summary must show the budget misses. The verifier rejects control reports as
+release evidence.

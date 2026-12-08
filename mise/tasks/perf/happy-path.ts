@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { cpus, hostname, release, version } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import { command } from "../../../scripts/command.ts";
@@ -18,7 +19,7 @@ import { fixture } from "../../../test/github-fixture.ts";
 
 const { values: opts } = parseArgs({ options: {
   output: { type: "string" }, baseline: { type: "string" }, runs: { type: "string", default: "40" },
-  seed: { type: "string", default: "0" }, "allow-dirty": { type: "boolean" },
+  seed: { type: "string", default: "0" }, "allow-dirty": { type: "boolean" }, "slow-add": { type: "boolean" },
   "migration-from": { type: "string" }, "migration-to": { type: "string" }, "migration-schemas": { type: "string" },
 } });
 assert(opts.output, "Usage: mise run perf:happy-path -- --output report.json [--baseline <checkout>] [--runs 40] [--seed 0]");
@@ -105,10 +106,18 @@ async function measureAdd(binary: string, warm: boolean) {
     }
     const queries = () => f.requestLog.filter(r => r.query === "Identity" || r.query === "Resolve").map(r => r.query);
     assert.deepEqual(queries(), warm ? ["Identity", "Resolve"] : []);
+    const release = opts["slow-add"] && warm ? f.holdResolve(3) : undefined;
     const started = performance.now();
-    const { stdout } = await exec(binary, ["watch", "add", "acme/demo#3", "--consumer", "measure", "--json"],
-      { env: f.env, encoding: "utf8", timeout: 12_000 });
-    const elapsedMs = performance.now() - started;
+    const late = release && delay(150).then(release);
+    let stdout: string;
+    let elapsedMs: number;
+    try {
+      ({ stdout } = await exec(binary, ["watch", "add", "acme/demo#3", "--consumer", "measure", "--json"],
+        { env: f.env, encoding: "utf8", timeout: 12_000 }));
+      elapsedMs = performance.now() - started;
+    } finally {
+      if (late) await late;
+    }
     type Watch = { id: number; target: { number: number }; registered_at: number; expires_at: number };
     const receipt = JSON.parse(stdout) as Watch;
     assert(Number.isSafeInteger(receipt.id) && receipt.id > 0 && receipt.target.number === 3);
@@ -142,7 +151,7 @@ const samples: Sample[] = [];
 const report = {
   version: 1, started: new Date().toISOString(), platform: nativePlatform(),
   host: { name: hostname(), kernel: release(), image: process.env.ImageVersion ?? null, os: version(), cpu: cpus()[0]?.model },
-  node: process.version, rust, runs, warmups: 0, seed, fixture: "happy-path-v1",
+  node: process.version, rust, runs, warmups: 0, seed, fixture: "happy-path-v1", positiveControl: !!opts["slow-add"],
   actual: actualBuilds, sameUpgradeSource: false, deltas: [] as ReturnType<typeof pairedDelta>[],
   activation: {} as Record<string, Binaries["activation"]>,
   builds: { candidate: candidateInfo, baseline: baselineInfo || null } as Record<string, ReturnType<typeof git> & { sha256?: Binaries["sha256"] } | null>,
