@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
-import { check, cliPath, comment, epoch, eventually, fixture, iso, legacy, type Delivery } from "./github-fixture.ts";
+import { check, cliPath, comment, epoch, eventually, fixture, iso, legacy, waitForDoctor, type Delivery } from "./github-fixture.ts";
 
 function follower(env: NodeJS.ProcessEnv, consumer: string) {
   const child = spawn(cliPath, ["events", "follow", "--consumer", consumer], { env, stdio: ["ignore", "pipe", "pipe"] });
@@ -85,7 +85,7 @@ test("explicit event filters update an active watch without restarting it or rep
   const closeAt = (await coverage()).next_poll_at;
   Object.assign(target, { state: "CLOSED", closedAt: iso(closeAt - 1) });
   await f.time(closeAt);
-  await eventually(f.status, status => status.active_watches === 1);
+  await f.waitForStatus(status => status.active_watches === 1);
   assert.equal((await list("ci", "--history"))[0].end_reason, "closed");
   assert((await f.inbox("broad")).some(row => row.kind === "closed"));
   const after = await f.inbox("ci");
@@ -102,7 +102,7 @@ test("concurrent first adds share polling, and durable replay outlives active wa
   assert.notEqual(a.id, b.id);
   assert.equal((await f.add(1, "pi:a", "--ttl", "1s")).expires_at, a.expires_at);
   assert.equal(a.expires_at, epoch + 7 * 86_400);
-  const ready = await eventually(f.status, s => s.active_watches === 2 && s.coverage[0].last_ok_at === epoch);
+  const ready = await f.waitForStatus(s => s.active_watches === 2 && s.coverage[0].last_ok_at === epoch);
   assert.equal(ready.targets, 1);
   assert.equal(f.requestLog.filter(q => q.query === "Identity").length, 1);
   const live = follower(f.env, "pi:a");
@@ -139,7 +139,7 @@ test("concurrent first adds share polling, and durable replay outlives active wa
   assert.equal((await f.inbox("pi:b", "--history"))[0].acked, true);
   assert.equal(f.requestLog.length, requests);
   await f.time(at + 7 * 86_400 + 1);
-  await eventually(() => f.inbox("pi:a", "--history"), rows => rows.length === 0);
+  await eventually(f.inboxProbe("pi:a", "--history"), rows => rows.length === 0);
 });
 
 test("inbox snapshots bound freshness to one consumer without replaying or acknowledging", timed, async t => {
@@ -197,7 +197,7 @@ test("partial timeline and check pages, legacy status, and same-head rerun", tim
   pr.checks = Array.from({ length: 155 }, (_, i) => check(i, i === 148 ? "FAILURE" : "SUCCESS", epoch - 60));
   pr.checks[2] = legacy(2, "ERROR", epoch - 60);
   await Promise.all([f.add(1, "runner"), f.add(2, "other")]);
-  const loaded = await eventually(f.status, s => s.targets === 2 && s.coverage.every(row => row.last_ok_at && !row.ci_paging));
+  const loaded = await f.waitForStatus(s => s.targets === 2 && s.coverage.every(row => row.last_ok_at && !row.ci_paging));
   const url = "https://github.com/acme/demo/pull/1";
   const count = () => f.requestLog.filter(request => request.query === "CheckPages").length;
   assert.equal(count(), 2);
@@ -210,7 +210,7 @@ test("partial timeline and check pages, legacy status, and same-head rerun", tim
   pr.checks[2] = legacy(2, "SUCCESS", at - 2);
   // Simulate both a rejected detail query and an unrelated target succeeding in the same batch.
   await f.time(at + 180);
-  const degraded = await eventually(f.status, s => s.coverage.some(row => row.target === url && row.base_error && row.ci_error));
+  const degraded = await f.waitForStatus(s => s.coverage.some(row => row.target === url && row.base_error && row.ci_error));
   assert.equal((await f.inbox("other")).length, 1);
   assert.deepEqual(await f.inbox("runner"), []); // Missing continuation is not evidence of recovery.
   assert.match(degraded.coverage.find(row => row.target === url)!.base_error!, /timeline unavailable/);
@@ -218,7 +218,7 @@ test("partial timeline and check pages, legacy status, and same-head rerun", tim
   at = f.now + 61;
   f.badCheckPage.clear();
   await f.time(at);
-  const notices = await eventually(() => f.inbox("runner"), rows => rows.length === 2);
+  const notices = await eventually(f.inboxProbe("runner"), rows => rows.length === 2);
   assert.deepEqual(new Set(notices.map(row => row.kind)), new Set(["check_failed", "check_recovered"]));
   assert.equal(notices.find(row => row.kind === "check_failed")!.details.name, "job-151");
   // Fix the timeline; the next normal poll picks up a new success on the same SHA.
@@ -227,7 +227,7 @@ test("partial timeline and check pages, legacy status, and same-head rerun", tim
   pr.checks[151] = check(151, "SUCCESS", next - 1);
   // Deeper slots also get a full scan when the count summary hasn't changed.
   await f.time(Math.max(next, at + 180));
-  const recovered = await eventually(() => f.inbox("runner"), rows => rows.some(row => row.kind === "check_recovered" && row.details.name === "job-151"));
+  const recovered = await eventually(f.inboxProbe("runner"), rows => rows.some(row => row.kind === "check_recovered" && row.details.name === "job-151"));
   assert.equal(recovered.length, 3);
   assert.equal(pr.head, "head-1");
 });
@@ -236,12 +236,12 @@ test("timeline pages, delayed draft review, old-thread reply and lifecycle recon
   const f = await fixture(t);
   const pr = f.target(1);
   await Promise.all([f.add(1, "always", "--until", "expiry"), f.add(1, "terminal"), f.add(1, "merge", "--until", "merged")]);
-  const ready = await eventually(f.status, s => s.active_watches === 3 && s.coverage[0].last_ok_at === epoch);
+  const ready = await f.waitForStatus(s => s.active_watches === 3 && s.coverage[0].last_ok_at === epoch);
   const first = ready.coverage[0].next_poll_at;
   pr.timeline = Array.from({ length: 21 }, (_, i) => comment(i + 1, epoch + 1));
   pr.timeline.push({ __typename: "PullRequestReview", id: "draft", state: "PENDING", createdAt: iso(epoch + 1) });
   await f.time(first);
-  await eventually(() => f.inbox("always"), rows => rows.length === 21);
+  await eventually(f.inboxProbe("always"), rows => rows.length === 21);
   assert.equal(f.requestLog.filter(row => row.at === first && row.query === "Poll").length, 2);
 
   // Not in the timeline (simulating an old draft); the review safety sweep sees its submission.
@@ -255,7 +255,7 @@ test("timeline pages, delayed draft review, old-thread reply and lifecycle recon
   pr.inline.push({ ...row("original", submitted), updated_at: iso(epoch - 1000) });
   f.badReview.add("draft");
   await f.time(epoch + 601);
-  const waiting = await eventually(f.status, s => !!s.coverage[0]?.hydrate_error);
+  const waiting = await f.waitForStatus(s => !!s.coverage[0]?.hydrate_error);
   assert((await f.inbox("always")).some(row => row.kind === "review_submitted"));
   assert(!(await f.inbox("always")).some(row => row.kind === "review_comment_created"));
   // Failed hydration must survive a restart even after the review itself is committed.
@@ -264,7 +264,7 @@ test("timeline pages, delayed draft review, old-thread reply and lifecycle recon
   f.badReview.clear();
   await f.time(epoch + 662);
   await f.cli("service", "start");
-  const detailed = await eventually(() => f.inbox("always"), rows => rows.length === 23);
+  const detailed = await eventually(f.inboxProbe("always"), rows => rows.length === 23);
   const submission = detailed.find(row => row.kind === "review_submitted")!;
   assert.equal(submission.details.verdict, "CHANGES_REQUESTED");
   const original = detailed.find(row => row.kind === "review_comment_created")!;
@@ -279,7 +279,7 @@ test("timeline pages, delayed draft review, old-thread reply and lifecycle recon
   pr.closedAt = iso(epoch + 1100);
   pr.timeline.push({ __typename: "ClosedEvent", createdAt: pr.closedAt });
   await f.time(epoch + 1205);
-  await eventually(f.status, s => s.active_watches === 2);
+  await f.waitForStatus(s => s.active_watches === 2);
   const closed = await f.inbox("terminal");
   assert.ok(closed.some(row => row.kind === "review_dismissed"));
   assert.equal(closed.filter(row => row.kind === "closed").length, 1);
@@ -289,13 +289,13 @@ test("timeline pages, delayed draft review, old-thread reply and lifecycle recon
   pr.closedAt = undefined;
   pr.timeline.push({ __typename: "ReopenedEvent", createdAt: iso(epoch + 1230) });
   await f.time(epoch + 1235);
-  await eventually(() => f.inbox("merge"), rows => rows.some(row => row.kind === "reopened"));
+  await eventually(f.inboxProbe("merge"), rows => rows.some(row => row.kind === "reopened"));
   assert.equal((await f.inbox("terminal")).length, closed.length);
   pr.state = "MERGED";
   pr.closedAt = pr.mergedAt = iso(epoch + 1250);
   pr.timeline.push({ __typename: "ClosedEvent", createdAt: pr.mergedAt }, { __typename: "MergedEvent", createdAt: pr.mergedAt });
   await f.time(epoch + 1270);
-  await eventually(f.status, s => s.active_watches === 1);
+  await f.waitForStatus(s => s.active_watches === 1);
   const merged = await f.inbox("merge");
   assert.equal(merged.filter(row => row.kind === "merged").length, 1);
   assert.equal(merged.filter(row => row.kind === "closed").length, 1);
@@ -309,18 +309,18 @@ test("marking a draft ready delivers one nonterminal state notice", timed, async
     f.add(1, "lifecycle", "--events", "state"),
     f.add(1, "checks", "--events", "ci"),
   ]);
-  const first = await eventually(f.status, s => s.active_watches === 2 && s.coverage[0].last_ok_at === epoch);
+  const first = await f.waitForStatus(s => s.active_watches === 2 && s.coverage[0].last_ok_at === epoch);
   const at = first.coverage[0].next_poll_at;
   const url = "https://github.com/acme/demo/pull/1#event-42";
   f.target(1).timeline.push({ __typename: "ReadyForReviewEvent", id: "ready-42",
     createdAt: iso(at - 1), url, actor: { login: "octocat" } });
   await f.time(at);
-  const [notice] = await eventually(() => f.inbox("lifecycle"), rows => rows.length === 1);
+  const [notice] = await eventually(f.inboxProbe("lifecycle"), rows => rows.length === 1);
   assert.equal(notice.kind, "ready_for_review");
   assert.deepEqual(notice.details, { url, author: "octocat" });
   const next = (await f.status()).coverage[0].next_poll_at;
   await f.time(next);
-  const status = await eventually(f.status, s => s.coverage[0].last_ok_at === next);
+  const status = await f.waitForStatus(s => s.coverage[0].last_ok_at === next);
   assert.equal(status.active_watches, 2);
   assert.deepEqual((await f.inbox("lifecycle")).map(row => row.id), [notice.id]);
   assert.deepEqual(await f.inbox("checks"), []);
@@ -333,7 +333,7 @@ test("authentication, explicit stop, stale socket, and rate-limit retry", timed,
   assert.equal((await f.status()).active_watches, 0);
   f.setUnavailable(false);
   await f.add(2, "local");
-  const status = await eventually(f.status, s => s.active_watches === 1 && s.coverage[0].last_ok_at === epoch);
+  const status = await f.waitForStatus(s => s.active_watches === 1 && s.coverage[0].last_ok_at === epoch);
   assert.ok(status.pid);
   // An abrupt exit leaves the filesystem socket behind and the watch committed.
   process.kill(status.pid, "SIGKILL");
@@ -343,14 +343,14 @@ test("authentication, explicit stop, stale socket, and rate-limit retry", timed,
   assert.notEqual(resumed.pid, status.pid);
   f.throttleNext();
   await f.time(epoch + 31);
-  const limited = await eventually(f.status, s => s.rate?.paused_until != null && s.coverage[0].base_error != null);
+  const limited = await f.waitForStatus(s => s.rate?.paused_until != null && s.coverage[0].base_error != null);
   assert.ok(limited.rate!.paused_until! >= epoch + 161);
   const attempts = f.requestLog.length;
   await f.time(epoch + 110);
-  await eventually(f.status, s => s.coverage[0].next_poll_at > epoch + 110);
+  await f.waitForStatus(s => s.coverage[0].next_poll_at > epoch + 110);
   assert.equal(f.requestLog.length, attempts);
   await f.time(epoch + 182);
-  await eventually(f.status, s => s.coverage[0].last_ok_at === epoch + 182);
+  await f.waitForStatus(s => s.coverage[0].last_ok_at === epoch + 182);
   await f.cli("service", "stop");
   await f.waitForStop(true);
   assert.equal(await f.cli("events", "follow"), "");
@@ -363,16 +363,16 @@ test("a terminal watch retires after the bounded final window even when a surfac
   const f = await fixture(t);
   const item = f.target(2);
   await f.add(2, "owner");
-  const ready = await eventually(f.status, s => s.coverage[0]?.last_ok_at === epoch);
+  const ready = await f.waitForStatus(s => s.coverage[0]?.last_ok_at === epoch);
   const at = ready.coverage[0].next_poll_at;
   f.badTimeline.add(item.id);
   item.state = "CLOSED";
   item.closedAt = iso(at - 1);
   await f.time(at);
-  await eventually(() => f.inbox("owner"), rows => rows.some(row => row.kind === "closed"));
+  await eventually(f.inboxProbe("owner"), rows => rows.some(row => row.kind === "closed"));
   assert.equal((await f.status()).active_watches, 1); // Still trying to complete the timeline.
   await f.time(at + 61);
-  await eventually(f.status, s => s.active_watches === 0);
+  await f.waitForStatus(s => s.active_watches === 0);
   const [ended] = await f.json<Array<{ end_reason: string; final_incomplete: boolean }>>("watch", "list", "--history", "--consumer", "owner");
   assert.equal(ended.end_reason, "closed");
   assert.equal(ended.final_incomplete, true);
@@ -385,14 +385,25 @@ for (const size of [30, 100]) {
       await Promise.all(Array.from({ length: Math.min(20, size - i + 1) }, (_, j) => f.add(i + j, "primary", "--ttl", "15m")));
     }
     await Promise.all([f.add(1, "extra", "--ttl", "15m"), f.add(size, "extra", "--ttl", "15m")]);
-    await eventually(f.status, s => s.targets === size && s.coverage.every(row => row.last_ok_at === epoch));
+    await f.waitForStatus(s => s.targets === size && s.coverage.every(row => row.last_ok_at === epoch));
     if (size === 100) await assert.rejects(f.add(size + 1, "extra"), /100 distinct targets/);
     await f.time(epoch + 245);
-    const normal = await eventually(f.status, s => s.coverage.every(row => row.last_ok_at === epoch + 245));
+    const normal = await f.waitForStatus(s => s.coverage.length === size && s.coverage.every(row => row.last_ok_at === epoch + 245));
     assert(normal.coverage.every(row => row.next_poll_at === epoch + 305));
     for (let i = 1; i <= size; i++) f.target(i).timeline.push(comment(i, epoch + 246));
-    await f.time(epoch + 305);
-    const arrivals = await eventually(() => f.inbox("primary"), rows => rows.length === size);
+    const due = epoch + 305;
+    await f.time(due);
+    const expected = Array.from({ length: size }, (_, i) =>
+      `https://github.com/acme/demo/${i % 2 === 0 ? "pull" : "issues"}/${i + 1}`);
+    await waitForDoctor(async remaining => {
+      const coverage = new Map((await f.status(remaining)).coverage?.map(row => [row.target, row.last_ok_at]));
+      return expected.filter(target => coverage.get(target) !== due)
+        .map(target => ({ target, last_ok_at: coverage.get(target) ?? null }));
+    }, missing => missing.length === 0, { condition: `all ${size} target polls to commit at ${due}` });
+    const arrivals = await f.inbox("primary");
+    const seen = new Set(arrivals.map(row => row.target_url));
+    assert.deepEqual(expected.filter(target => !seen.has(target)), [], "Missing deliveries after committed polls");
+    assert.equal(arrivals.length, size);
     const lags = arrivals.map(row => {
       assert(row.source_at !== null);
       return row.observed_at - row.source_at;
@@ -405,7 +416,7 @@ for (const size of [30, 100]) {
     assert.equal((await f.inbox("extra")).length, 2);
     t.diagnostic(`${size} targets: ${batches.length} base queries in a normal cycle; simulated p95 queue lag ${lags[Math.ceil(size * .95) - 1]} s`);
     await f.time(epoch + 901);
-    await eventually(f.status, s => s.active_watches === 0);
+    await f.waitForStatus(s => s.active_watches === 0);
     assert.equal(f.requestLog.filter(row => row.at === epoch + 901).length, 0);
   });
 }

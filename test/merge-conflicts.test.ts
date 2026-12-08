@@ -10,7 +10,7 @@ test("an already-conflicting PR alerts once per watch generation, not per subscr
   const f = await fixture(t);
   f.target(1).mergeable = "CONFLICTING";
   await f.add(1, "original");
-  const [first] = await eventually(() => f.inbox("original"), rows => rows.length === 1);
+  const [first] = await eventually(f.inboxProbe("original"), rows => rows.length === 1);
   assert.equal(first.kind, kind);
   assert.equal(first.version, 1);
   assert.equal(first.target_url, url);
@@ -28,7 +28,7 @@ test("an already-conflicting PR alerts once per watch generation, not per subscr
   }
   await f.waitForStop();
   await f.add(1, "original");
-  const notices = await eventually(() => f.inbox("original"), rows => rows.length === 2);
+  const notices = await eventually(f.inboxProbe("original"), rows => rows.length === 2);
   assert(notices.every(row => row.kind === kind && row.observed_at === epoch));
   assert.equal(new Set(notices.map(row => row.event_id)).size, 2);
 });
@@ -43,14 +43,20 @@ test("conflict episodes survive inconclusive results and restarts, and can recur
   await f.add(2, "issue");
   await assert.rejects(f.add(2, "invalid", "--events", "conflicts"), /conflicts; allowed groups: comments, state/);
   await assert.rejects(f.cli("watch", "add", `acme/demo@${"a".repeat(40)}`, "--events", "conflicts"), /only support --events ci/);
-  const coverage = async () => (await f.status()).coverage.find(row => row.target === url);
-  await eventually(coverage, row => row?.last_ok_at === epoch);
+  async function coverage(at?: number) {
+    const matches = (row: Awaited<ReturnType<typeof f.status>>) =>
+      row.coverage?.find(item => item.target === url && (at === undefined || item.last_ok_at === at));
+    const row = await f.waitForStatus(row => matches(row) !== undefined,
+      at === undefined ? `coverage of ${url}` : `poll of ${url} at ${at}`);
+    return matches(row)!;
+  }
+  await coverage(epoch);
   assert.deepEqual(await f.inbox("default"), []);
 
   async function poll() {
-    const next = (await coverage())!.next_poll_at;
+    const next = (await coverage()).next_poll_at;
     await f.time(next);
-    await eventually(coverage, row => row?.last_ok_at === next);
+    await coverage(next);
     return next;
   }
   async function conflicts() {

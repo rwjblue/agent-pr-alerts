@@ -166,10 +166,10 @@ test("Pi can register, read, and acknowledge a numbered watch", { timeout: 35_00
   t.after(() => { chat.emit("session_shutdown"); });
 
   await chat.command(`watch ${prUrl}`);
-  const ready = await eventually(f.status, s => s.active_watches === 1 && s.coverage[0]?.last_ok_at === epoch);
+  const ready = await f.waitForStatus(s => s.active_watches === 1 && s.coverage[0]?.last_ok_at === epoch);
   f.target(1).checks = [check(1, "FAILURE", epoch + 1)];
   await f.time(ready.coverage[0].next_poll_at);
-  const [event] = await eventually(() => f.inbox("pi:compat"), rows => rows.length === 1);
+  const [event] = await eventually(f.inboxProbe("pi:compat"), rows => rows.length === 1);
   assert.match((await chat.tool("agent_pr_inbox", {})).content[0].text, /check_failed/);
   await chat.command(`ack ${event.id}`);
   assert.deepEqual(await f.inbox("pi:compat"), []);
@@ -202,13 +202,13 @@ test("Pi auto-watches PR creations by default, with chat and profile opt-outs", 
   a.emit("tool_result", create);
   a.emit("tool_result", directCreate("gh api -X POST repos/acme/demo/pulls", JSON.stringify({ html_url: apiUrl, number: 3 })));
   a.emit("tool_result", { ...mcpCreate(mcpUrl), parentToolCallId: "script", toolCallId: "script/1" });
-  const list = (chat: string) => f.json<{ target: { number: number } }[]>("watch", "list", "--consumer", `pi:${chat}`);
-  const watched = await eventually(() => list("auto"), rows => rows.length === 3);
+  const list = (chat: string) => f.jsonProbe<{ target: { number: number } }[]>("watch", "list", "--consumer", `pi:${chat}`);
+  const watched = await eventually(list("auto"), rows => rows.length === 3);
   assert.deepEqual(watched.map(row => row.target.number).sort(), [1, 3, 5]);
-  assert.deepEqual(await list("opt-out"), []);
+  assert.deepEqual(await list("opt-out")(), []);
   await optOut.command("auto default");
   optOut.emit("tool_result", mcpCreate(mcpUrl));
-  await eventually(() => list("opt-out"), rows => rows.length === 1 && rows[0].target.number === 5);
+  await eventually(list("opt-out"), rows => rows.length === 1 && rows[0].target.number === 5);
 
   process.env.AGENT_PR_ALERTS_AUTO_WATCH = "off";
   const profile = harness(f.dir, "profile-off");
@@ -218,10 +218,10 @@ test("Pi auto-watches PR creations by default, with chat and profile opt-outs", 
   await profile.command("auto status");
   assert.match(profile.notices.at(-1)!, /Auto-watch off/);
   profile.emit("tool_result", create);
-  assert.deepEqual(await list("profile-off"), []);
+  assert.deepEqual(await list("profile-off")(), []);
   await profile.command("auto on");
   profile.emit("tool_result", create);
-  await eventually(() => list("profile-off"), rows => rows.length === 1 && rows[0].target.number === 1);
+  await eventually(list("profile-off"), rows => rows.length === 1 && rows[0].target.number === 1);
 });
 
 test("Pi forwards explicit event filters and updates without falling back to a broad watch", { timeout: 35_000 }, async t => {
@@ -284,7 +284,7 @@ test("Pi scopes to the saved chat; opts in to issue creation, resumes backlog, a
   a.emit("tool_result", directCreate("gh issue view 2", issueUrl));
   assert.equal((await f.json<unknown[]>("watch", "list", "--consumer", "pi:a")).length, 1);
   a.emit("tool_result", directCreate("gh issue create --title Demo", issueUrl));
-  const ready = await eventually(f.status, s => s.active_watches === 2 && s.coverage.every(row => row.last_ok_at === epoch));
+  const ready = await f.waitForStatus(s => s.active_watches === 2 && s.coverage.every(row => row.last_ok_at === epoch));
   assert.deepEqual(await f.json<unknown[]>("watch", "list", "--consumer", "pi:b"), []);
   const at = Math.max(...ready.coverage.map(row => row.next_poll_at));
   await eventually(() => existsSync(join(f.dir, "a.jsonl.agent-pr-alerts-wake")), Boolean);
@@ -391,7 +391,7 @@ test("Pi keeps its inbox cursor while the running daemon is replaced", {
   const initial = await f.waitForPoll(prUrl);
   f.target(1).timeline = [comment(1, epoch + 1)];
   await f.time(initial.next_poll_at);
-  const [existing] = await eventually(() => f.inbox("pi:upgrade"), rows => rows.length === 1);
+  const [existing] = await eventually(f.inboxProbe("pi:upgrade"), rows => rows.length === 1);
   const { next_poll_at: due } = await f.waitForPoll(prUrl);
   chat.emit("session_start");
   try {
@@ -456,7 +456,7 @@ test("Pi registers a commit or landing SHA, shows commit alerts, and doesn't inf
   await chat.command(`watch ${commitUrl}/?source=example`);
   assert(chat.notices.at(-1)?.includes(commitUrl));
   await chat.command(`watch acme/demo@${sha}`);
-  const ready = await eventually(f.status, s => s.active_watches === 1 && s.coverage[0]?.last_ok_at === epoch);
+  const ready = await f.waitForStatus(s => s.active_watches === 1 && s.coverage[0]?.last_ok_at === epoch);
   await chat.command("list");
   assert.match(chat.pickers.at(-1)!.items[0], /\/commit\/[a-f0-9]{40}.*watching CI/);
   const at = ready.coverage[0].next_poll_at;
@@ -469,10 +469,10 @@ test("Pi registers a commit or landing SHA, shows commit alerts, and doesn't inf
   assert.deepEqual(await f.inbox("pi:commit"), []);
   assert.equal(chat.stats.get("agent-pr-alerts"), undefined);
 
-  const next = await eventually(f.status, s => s.coverage[0]?.last_ok_at === at);
+  const next = await f.waitForStatus(s => s.coverage[0]?.last_ok_at === at);
   commit.checks = [check(1, "SUCCESS", at + 1)];
   await f.time(next.coverage[0].next_poll_at);
-  await eventually(() => f.inbox("pi:commit"), rows => rows.some(row => row.kind === "check_recovered"));
+  await eventually(f.inboxProbe("pi:commit"), rows => rows.some(row => row.kind === "check_recovered"));
   assert.match((await chat.tool("agent_pr_inbox", {})).content[0].text, /check_recovered/);
   await chat.command("inbox");
   assert.match(chat.confirmations.at(-1)!, /check recovered/);

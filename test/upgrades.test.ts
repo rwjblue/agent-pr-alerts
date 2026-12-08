@@ -45,7 +45,7 @@ test("concurrent replacements share the launch gate and keep inbox and poll stat
   await mkdir(barrier);
   f.beforeStop(async () => {
     await writeFile(join(barrier, "prepare"), "");
-    await writeFile(join(barrier, "late"), "");
+    await writeFile(join(barrier, "release"), "");
   });
   const gated = { ...f.env, AGENT_PR_ALERTS_TEST_LAUNCH_BARRIER: barrier };
   const b = withGeneration(gated, bGen);
@@ -69,7 +69,7 @@ test("concurrent replacements share the launch gate and keep inbox and poll stat
   assert.equal((await control(f.dir, { op: "prepare_upgrade", instance: oldHello.instance, target_generation: aGen })).type, "error");
   f.target(1).timeline = [comment(1, epoch + 1), comment(2, epoch + 2)];
   await f.time(polled.next_poll_at);
-  const deliveries = await eventually(() => f.inbox(consumer), rows => rows.length === 2);
+  const deliveries = await eventually(f.inboxProbe(consumer), rows => rows.length === 2);
   const checkpoint = (await f.status()).coverage.find(row => row.target.endsWith("/pull/1"));
   assert(checkpoint && checkpoint.last_ok_at !== null);
   const due = checkpoint.next_poll_at;
@@ -100,8 +100,10 @@ test("concurrent replacements share the launch gate and keep inbox and poll stat
   const third = add(late, 4, "new-3");
   void third.catch(() => {});
   f.beforeStop(async () => { await Promise.allSettled([third]); });
+  await eventually(() => existsSync(join(barrier, "late-parked")), Boolean, { condition: "third CLI parked at launch gate" });
   f.target(1).timeline.push(comment(3, checkpoint.last_ok_at + 1));
   await f.time(due); // The replacement starts with work already due.
+  await writeFile(join(barrier, "release"), "");
   const [newWatches] = await Promise.all([firstTwo, third]);
   assert.notEqual(newWatches[0].id, newWatches[1].id);
   assert.deepEqual(await exited, [75, null]);
@@ -112,7 +114,7 @@ test("concurrent replacements share the launch gate and keep inbox and poll stat
   const [watch] = await a("watch", "list", "--consumer", consumer, "--json");
   assert.equal(watch.id, registered.id);
   assert.equal(watch.expires_at, registered.expires_at);
-  const fresh = await eventually(() => f.inbox(consumer), rows => rows.length === 2);
+  const fresh = await eventually(f.inboxProbe(consumer), rows => rows.length === 2);
   assert(fresh[1].id > deliveries[1].id);
   const history = await f.inbox(consumer, "--history");
   assert.deepEqual(history.map(row => [row.id, row.acked]), [[deliveries[0].id, true], [deliveries[1].id, false], [fresh[1].id, false]]);
@@ -177,6 +179,32 @@ test("a detached replacement keeps the gate when its caller exits, without dispa
   await eventually(() => received, rows => rows.length === 2);
   assert.equal(received[1].id, received[0].id, "follow reconnects after the parked caller’s shorter deadline expires");
   assert.equal((await b("events", "count", "--consumer", "original")).unread, 1);
+});
+
+test("doctor retains hello if its diagnostic RPC loses a retiring listener", timed, async t => {
+  const f = await fixture(t);
+  const installed = (await f.serviceStatus()).installed;
+  const hello = { ...installed, instance: "retiring", phase: "ready", pause_epoch: 0 };
+  const received: string[] = [];
+  const server = createServer(socket => {
+    createInterface({ input: socket }).once("line", line => {
+      const frame = JSON.parse(line);
+      received.push(frame.op);
+      if (frame.op === "hello") socket.end(JSON.stringify({ type: "hello", hello }) + "\n");
+      else socket.end(); // The listener retired after hello, before the status reply.
+    });
+  });
+  try {
+    server.listen(join(f.dir, "rpc.sock"));
+    await once(server, "listening");
+    const status = await f.json<ServiceStatus>("doctor");
+    assert.deepEqual(received, ["hello", "status"]);
+    assert.equal(status.running, true);
+    assert.deepEqual(status.serving, hello);
+    assert.equal(status.pid, undefined, "must not invent details the daemon didn't return");
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });
 
 test("a follower retries lost reconnect admission within its maintenance window", timed, async () => {

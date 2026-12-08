@@ -23,26 +23,40 @@ type Commit = { sha: string; checks: Node[] | null };
 
 type Wait = { timeout?: number; condition: string };
 
-export async function eventually<T>(check: (remaining: number) => Promise<T> | T, ok: (data: T) => boolean, wait: number | Wait = 9_000) {
-  const { timeout = 9_000, condition } = typeof wait === "number" ? { timeout: wait, condition: "fixture" } : wait;
+export async function eventually<T>(check: (remaining: number) => Promise<T> | T, ok: (data: T) => boolean,
+  wait: number | (Wait & { retryOn?: (error: unknown) => boolean }) = 9_000) {
+  const { timeout = 9_000, condition, retryOn } = typeof wait === "number" ? { timeout: wait, condition: "fixture" } : wait;
   const end = performance.now() + timeout;
   let last: T | undefined;
+  let lastRetry: unknown;
   while (end > performance.now()) {
+    let observed: { value: T } | undefined;
     try {
-      last = await check(Math.max(1, Math.ceil(end - performance.now())));
+      observed = { value: await check(Math.max(1, Math.ceil(end - performance.now()))) };
     } catch (error) {
       // A subprocess can use up the remaining wait budget. Report the wait
       // timeout with the last successful probe, not the subprocess's SIGTERM.
       if (performance.now() >= end && error instanceof Error && "timedOut" in error && error.timedOut === true) break;
-      throw error;
+      if (!retryOn?.(error)) throw error;
+      lastRetry = error;
     }
-    if (ok(last)) return last;
+    if (observed) {
+      last = observed.value;
+      if (ok(last)) return last;
+    }
     // Don't start another probe in the last sliver of the budget.
     const remaining = end - performance.now();
     if (remaining <= 40) break;
     await delay(40);
   }
-  throw new Error(`Timed out waiting for ${condition}; last value: ${String(JSON.stringify(last)).slice(0, 1600)}`);
+  throw new Error(`Timed out waiting for ${condition}; last value: ${String(JSON.stringify(last)).slice(0, 1600)}` +
+    (lastRetry ? `; last retry: ${String(lastRetry).slice(0, 800)}` : ""));
+}
+
+export function waitForDoctor<T>(probe: (remaining: number) => Promise<T>, ok: (row: T) => boolean, wait: Wait) {
+  return eventually(probe, ok, { ...wait, retryOn: error =>
+    error instanceof Error && "stderr" in error && typeof error.stderr === "string" &&
+    error.stderr.trim() === "agent-pr-alerts: service status unavailable: deadline has elapsed" });
 }
 
 function connection<T>(nodes: T[], start: number, length: number) {
@@ -127,25 +141,30 @@ export async function fixture(t: TestContext) {
   await writeFile(clock, String(at));
 
   const run = async (args: string[], budget = 25_000, overrides: NodeJS.ProcessEnv = env) => (await exec(cliPath, args, { env: overrides, timeout: budget })).stdout;
-  const cli = async (...args: string[]) => {
-    const deadline = performance.now() + 9_000;
+  const invoke = async (args: string[], budget = 9_000) => {
+    const deadline = performance.now() + budget;
     for (;;) {
       try {
-        return await run(args);
+        return await run(args, Math.max(1, Math.ceil(deadline - performance.now())));
       } catch (error) {
-        // Ordinary fixture commands wait for a busy or cold daemon. Only retry
-        // a request the CLI confirms it never sent, not an application error
-        // or an unknown mutation outcome. Deadline tests call the CLI directly.
-        if (performance.now() >= deadline ||
+        // Retry only a readiness failure that proves no application request
+        // was sent. Receipt and application errors still fail immediately.
+        if (deadline - performance.now() <= 40 ||
           !/service is still updating(?: or starting)?; request was not sent: deadline has elapsed/.test(String(error))) throw error;
         await delay(40);
+        if (performance.now() >= deadline) throw error;
       }
     }
   };
-  const json = async <T>(...args: string[]) => JSON.parse(await cli(...args, "--json")) as T;
-  const status = async (budget = 1_500) => JSON.parse(await run(["doctor", "--json"], Math.min(1_500, budget))) as Status;
+  const cli = (...args: string[]) => invoke(args);
+  const jsonProbe = <T>(...args: string[]) => async (budget?: number) => JSON.parse(await invoke([...args, "--json"], budget)) as T;
+  const json = <T>(...args: string[]) => jsonProbe<T>(...args)();
+  const inboxProbe = (consumer: string, ...args: string[]) => jsonProbe<Delivery[]>("events", "inbox", "--consumer", consumer, "--limit", "100", ...args);
+  const status = async (budget = 1_500) => JSON.parse(await run(["doctor", "--json"], budget)) as Status;
+  const waitForStatus = (ok: (row: Status) => boolean, condition = "daemon status") =>
+    waitForDoctor(status, row => Array.isArray(row.coverage) && ok(row), { condition });
   const serviceStatus = async (budget = 1_500, overrides: NodeJS.ProcessEnv = env) => {
-    const row = JSON.parse(await run(["service", "status", "--json"], Math.min(1_500, budget), overrides)) as ServiceStatus;
+    const row = JSON.parse(await run(["service", "status", "--json"], budget, overrides)) as ServiceStatus;
     assert(typeof row.running === "boolean" && Number.isSafeInteger(row.installed?.generation) && Array.isArray(row.installed.rpc), "Invalid installed service status");
     assert(row.serving === null || (Number.isSafeInteger(row.serving?.generation) && typeof row.serving.instance === "string" &&
       typeof row.serving.phase === "string" && Array.isArray(row.serving.rpc)), "Invalid serving service status");
@@ -237,10 +256,12 @@ export async function fixture(t: TestContext) {
       // can see a gap while a detached replacement still owns that gate.
       let stopAcknowledged = false;
       await eventually(async remaining => {
+        const end = performance.now() + remaining;
         const row = await stoppingStatus(remaining);
-        if (!row || (row.running && stopAcknowledged)) return false;
+        const left = Math.ceil(end - performance.now());
+        if (!row || left <= 0 || (row.running && stopAcknowledged)) return false;
         try {
-          const reply = JSON.parse(await run(["service", "stop", "--json"], Math.min(1_500, remaining)));
+          const reply = JSON.parse(await run(["service", "stop", "--json"], left));
           assert(typeof reply.stopped === "boolean", "Invalid service stop response");
           stopAcknowledged = reply.stopped;
           return !row.running && !reply.stopped;
@@ -400,7 +421,7 @@ export async function fixture(t: TestContext) {
   }
 
   return {
-    dir, env, cli, json, status, serviceStatus, waitForDaemonReady, waitForPoll, waitForStop, startupGate, trackChild,
+    dir, env, cli, json, jsonProbe, status, waitForStatus, serviceStatus, waitForDaemonReady, waitForPoll, waitForStop, startupGate, trackChild,
     beforeStop: (cleanup: () => void | Promise<void>) => beforeStop.push(cleanup),
     target, commit, hidden, badTimeline, badMergeability, badCheckPage, badCommitPage, badReview, requestLog,
     get now() { return at; }, get notModified() { return restNotModified; },
@@ -417,6 +438,7 @@ export async function fixture(t: TestContext) {
       await rename(`${clock}.tmp`, clock);
     },
     add(n: number, consumer: string, ...args: string[]) { return json<{ id: number; expires_at: number }>("watch", "add", `acme/demo#${n}`, "--consumer", consumer, ...args); },
-    inbox(consumer: string, ...args: string[]) { return json<Delivery[]>("events", "inbox", "--consumer", consumer, "--limit", "100", ...args); },
+    inboxProbe,
+    inbox(consumer: string, ...args: string[]) { return inboxProbe(consumer, ...args)(); },
   };
 }
