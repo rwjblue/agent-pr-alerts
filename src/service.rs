@@ -31,6 +31,9 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
+// This is the state-directory layout version, not the SQLite schema.
+// Managed schema migrations keep using this same directory.
+const DEFAULT_PROFILE: &str = "agent-pr-alerts/v2";
 const IDLE: Duration = Duration::from_secs(4);
 const SCRIPT_QUEUE: usize = 64;
 const SCRIPT_CHILDREN: usize = 16;
@@ -50,10 +53,9 @@ impl Paths {
             .or_else(|| {
                 env::var_os("XDG_STATE_HOME")
                     .filter(|p| !p.is_empty())
-                    .map(|p| PathBuf::from(p).join("agent-pr-alerts"))
-            })
-            .or_else(|| {
-                env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/state/agent-pr-alerts"))
+                    .map(PathBuf::from)
+                    .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/state")))
+                    .map(|root| root.join(DEFAULT_PROFILE))
             })
             .context("set HOME or AGENT_PR_ALERTS_STATE_DIR")?;
         ensure!(
