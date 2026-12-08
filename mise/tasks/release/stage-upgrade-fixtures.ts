@@ -29,7 +29,6 @@ try {
   const lock = readFileSync(join(source, "Cargo.lock"), "utf8");
   const registryPath = join(source, "src/store/migrations.rs");
   const registry = readFileSync(registryPath, "utf8");
-  const baseline = '    Step::sql(include_str!("../../migrations/0002_managed_baseline.sql")),\n];';
   const target = join(scratch, "target");
 
   for (const [label, version] of [["a", "0.0.101"], ["b", "0.0.102"], ["c", "0.0.103"]]) {
@@ -38,11 +37,11 @@ try {
     writeFileSync(join(source, "Cargo.lock"), replaceOnce(lock,
       /(?<=^\[\[package\]\]\nname = "agent-pr-alerts"\n)version = "[^"]+"$/m, `version = "${version}"`));
     if (label === "c") {
-      const file = "0003_acceptance.sql";
-      assert.equal(registry.split(baseline).length, 2, "Expected a schema-2 baseline; update the fixture for the new schema");
+      const file = "acceptance.sql";
       copyFileSync(join("test/fixtures/packaged-upgrade", file), join(source, "migrations", file));
-      writeFileSync(registryPath, registry.replace(baseline,
-        baseline.slice(0, -2) + `    Step::sql(include_str!("../../migrations/${file}")),\n];`));
+      // The registry order, not the SQL filename, assigns the next version.
+      writeFileSync(registryPath, replaceOnce(registry, /(^const STEPS: &\[Step\] = &\[\n[\s\S]*?)^\];$/m,
+        `$1    Step::sql(include_str!("../../migrations/${file}")),\n];`));
     }
     command("cargo", ["build", "--locked", "--release", "--target-dir", target], source);
     packNativeArchive(join(target, "release", nativeBinary), join(destination, `${label}.tar.gz`));
@@ -53,6 +52,6 @@ try {
 
 function replaceOnce(text: string, match: RegExp, replacement: string) {
   const matches = [...text.matchAll(new RegExp(match.source, "gm"))];
-  assert.equal(matches.length, 1, "Expected exactly one root package version");
+  assert.equal(matches.length, 1, `Expected exactly one match for ${match}`);
   return text.replace(match, replacement);
 }

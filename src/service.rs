@@ -5,6 +5,7 @@ use crate::{
     protocol::{
         self, ControlEnvelope, ControlReply, ControlRequest, Envelope, Frame, Hello, Phase, Request,
     },
+    script,
     store::{Store, Subscription},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -26,11 +27,13 @@ use tokio::{
     io::BufReader,
     net::{UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
-    sync::{Notify, watch},
+    sync::{Notify, Semaphore, mpsc, oneshot, watch},
     time::{Instant, sleep, timeout},
 };
 
 const IDLE: Duration = Duration::from_secs(4);
+const SCRIPT_QUEUE: usize = 64;
+const SCRIPT_CHILDREN: usize = 16;
 mod managed;
 use managed::{Ready, Startup};
 
@@ -232,6 +235,7 @@ pub(crate) struct App {
     lifecycle: Notify,
     drain_peer: Mutex<Option<UnixStream>>,
     poll: OnceLock<tokio::task::AbortHandle>,
+    scripts: mpsc::Sender<i64>,
     hello: Hello,
     state: PathBuf,
 }
@@ -319,13 +323,96 @@ impl App {
         complete: bool,
         at: i64,
     ) -> Result<()> {
-        self.store()?.save(job, facts, terminal, complete, at)?;
+        let scripts = self.store()?.save(job, facts, terminal, complete, at)?;
+        let mut skipped = 0;
+        for id in scripts {
+            if self.scripts.try_send(id).is_err() {
+                skipped += 1;
+            }
+        }
+        if skipped != 0 {
+            eprintln!("agent-pr-alerts: script queue full; {skipped} deliveries left unread");
+        }
+        self.changed();
+        Ok(())
+    }
+
+    async fn dispatch_scripts(&self, mut queue: mpsc::Receiver<i64>) {
+        let children = Arc::new(Semaphore::new(SCRIPT_CHILDREN));
+        while let Some(id) = queue.recv().await {
+            if self.phase() != Phase::Ready {
+                break;
+            }
+            if let Err(error) = self.dispatch_script(id, &children).await {
+                eprintln!("agent-pr-alerts: script delivery {id} left unread: {error:#}");
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn dispatch_script(&self, id: i64, children: &Arc<Semaphore>) -> Result<()> {
+        let Some((path, delivery)) = self.store()?.script_delivery(id)? else {
+            return Ok(());
+        };
+        let permit = children
+            .clone()
+            .try_acquire_owned()
+            .context("too many running scripts")?;
+        let to = delivery.consumer.clone();
+        let state = self.state.clone();
+        let (ready, prepared) = oneshot::channel();
+        let (start, admitted) = oneshot::channel();
+        let (result, launched) = oneshot::channel();
+        // File IO and the OS exec handshake can stall. Never do them on the
+        // service reactor or use its blocking pool (shutdown would join it).
+        std::thread::Builder::new()
+            .name("script-delivery".into())
+            .spawn(move || {
+                let _permit = permit;
+                let input = match script::prepare(&state, &delivery) {
+                    Ok(input) => input,
+                    Err(err) => {
+                        let _ = ready.send(Err(err));
+                        return;
+                    }
+                };
+                if ready.send(Ok(())).is_err() || admitted.blocking_recv().is_err() {
+                    return;
+                }
+                match script::spawn(&path, input) {
+                    Ok(mut child) => {
+                        let _ = result.send(Ok(()));
+                        let _ = child.reap();
+                    }
+                    Err(err) => {
+                        let _ = result.send(Err(err));
+                    }
+                }
+            })
+            .context("start script delivery worker")?;
+        prepared
+            .await
+            .context("script preparation ended unexpectedly")??;
+        if self.phase() != Phase::Ready || !self.store()?.script_pending(id)? {
+            return Ok(());
+        }
+        start
+            .send(())
+            .map_err(|_| anyhow!("script launch worker disconnected"))?;
+        launched
+            .await
+            .context("script launch ended unexpectedly")??;
+        self.store()?.ack(&[id], &to, now())?;
         self.changed();
         Ok(())
     }
 
     async fn add_watch(&self, input: &str, sub: Subscription<'_>, mode: AddMode) -> Result<Value> {
-        consumer(sub.consumer)?;
+        if sub.script.is_none() {
+            named_consumer(sub.consumer)?;
+        } else {
+            consumer(sub.consumer)?;
+        }
         ensure!(
             (1..=MAX_TTL).contains(&sub.ttl),
             "watch duration must be between 1s and 7d"
@@ -404,6 +491,46 @@ impl App {
                     },
                 )
                 .await
+            }
+            Request::AddScript {
+                target,
+                script,
+                ttl,
+                until,
+                groups,
+                merge_commit,
+            } => {
+                // The CLI checks executability; avoid potentially blocking file IO here.
+                let to = script::consumer(&script)?;
+                let mode = if merge_commit {
+                    AddMode::LandingCommit
+                } else if matches!(target.parse::<Selector>()?.selection, Selection::Commit(_)) {
+                    AddMode::Commit
+                } else {
+                    AddMode::Numbered
+                };
+                if !matches!(mode, AddMode::Numbered) {
+                    ensure!(
+                        until.is_none_or(|rule| rule == Until::Expiry)
+                            && groups.iter().all(|&group| group == Group::Ci),
+                        "commit watches only support --until expiry and --events ci"
+                    );
+                    self.add_watch(
+                        &target,
+                        Subscription::new(&to, ttl, Until::Expiry, &[Group::Ci])
+                            .with_script(&script),
+                        mode,
+                    )
+                    .await
+                } else {
+                    self.add_watch(
+                        &target,
+                        Subscription::new(&to, ttl, until.unwrap_or_default(), &groups)
+                            .with_script(&script),
+                        mode,
+                    )
+                    .await
+                }
             }
             Request::List { consumer, history } => Ok(serde_json::to_value(
                 self.store()?.list(&consumer, history)?,
@@ -644,7 +771,10 @@ async fn handle(app: Arc<App>, mut stream: UnixStream) -> Result<()> {
         .await;
     }
     match &envelope.request {
-        Request::Add { .. } | Request::AddCommit { .. } | Request::Resume => {
+        Request::Add { .. }
+        | Request::AddCommit { .. }
+        | Request::AddScript { .. }
+        | Request::Resume => {
             let resume = envelope
                 .pause_epoch
                 .context("resume epoch is missing")
@@ -784,6 +914,7 @@ async fn run_owned(
         pause_epoch: control.pause_epoch,
         phase: Phase::Ready,
     };
+    let (scripts, script_queue) = mpsc::channel(SCRIPT_QUEUE);
     let app = Arc::new(App {
         store: Mutex::new(store),
         github: tokio::sync::Mutex::new(github),
@@ -795,9 +926,14 @@ async fn run_owned(
         lifecycle: Notify::new(),
         drain_peer: Mutex::new(None),
         poll: OnceLock::new(),
+        scripts,
         hello,
         state: paths.state,
     });
+    let dispatcher = {
+        let app = app.clone();
+        tokio::spawn(async move { app.dispatch_scripts(script_queue).await })
+    };
     let mut poll = tokio::spawn(poller::run(app.clone()));
     app.poll
         .set(poll.abort_handle())
@@ -848,6 +984,8 @@ async fn run_owned(
     if !poll_done {
         let _ = poll.await;
     }
+    dispatcher.abort();
+    let _ = dispatcher.await;
     // A clean control frame keeps clients from mistaking idle shutdown for a crash.
     let _ = timeout(Duration::from_millis(350), async {
         while connections.join_next().await.is_some() {}
@@ -879,6 +1017,7 @@ async fn dispatch(
         request,
         Request::Add { .. }
             | Request::AddCommit { .. }
+            | Request::AddScript { .. }
             | Request::Remove { .. }
             | Request::Ack { .. }
             | Request::Resume
@@ -886,7 +1025,10 @@ async fn dispatch(
     );
     let resume = matches!(
         request,
-        Request::Add { .. } | Request::AddCommit { .. } | Request::Resume
+        Request::Add { .. }
+            | Request::AddCommit { .. }
+            | Request::AddScript { .. }
+            | Request::Resume
     );
     let pause_epoch = if resume {
         Some(managed::pause_epoch(paths, deadline).await?)
@@ -907,6 +1049,11 @@ async fn dispatch(
         let Ready::Serving(hello) = managed::ensure_ready(paths, start, deadline).await? else {
             return Ok(None);
         };
+        ensure!(
+            !matches!(envelope.request, Request::AddScript { .. })
+                || hello.schema >= script::SCHEMA,
+            "serving daemon does not support script watches; request was not sent"
+        );
         let Some(stream) = timeout(
             deadline.saturating_duration_since(Instant::now()),
             try_connect(paths),

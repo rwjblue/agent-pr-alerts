@@ -56,6 +56,13 @@ pub fn ttl(input: &str) -> Result<i64> {
 }
 
 pub fn consumer(input: &str) -> Result<()> {
+    if crate::script::reserved_consumer(input) {
+        return Ok(());
+    }
+    named_consumer(input)
+}
+
+pub fn named_consumer(input: &str) -> Result<()> {
     ensure!(
         !input.is_empty()
             && input.len() <= 128
@@ -405,6 +412,8 @@ pub struct Watch {
     pub id: i64,
     pub target: Target,
     pub consumer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
     pub registered_at: i64,
     pub expires_at: i64,
     pub until: Until,

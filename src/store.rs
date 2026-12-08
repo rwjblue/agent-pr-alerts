@@ -13,6 +13,7 @@ pub struct Subscription<'a> {
     pub ttl: i64,
     pub until: Until,
     pub groups: &'a [Group],
+    pub script: Option<&'a str>,
 }
 
 impl<'a> Subscription<'a> {
@@ -22,7 +23,13 @@ impl<'a> Subscription<'a> {
             ttl,
             until,
             groups,
+            script: None,
         }
+    }
+
+    pub fn with_script(mut self, path: &'a str) -> Self {
+        self.script = Some(path);
+        self
     }
 }
 
@@ -31,7 +38,7 @@ fn json<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<T>
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(e)))
 }
 
-const WATCH: &str = "SELECT w.id,t.target,w.consumer,w.registered,w.expires,w.until_rule,w.groups,w.reason,w.drain_until,w.incomplete,t.poll FROM watches w JOIN targets t ON w.target_id=t.id";
+const WATCH: &str = "SELECT w.id,t.target,w.consumer,w.registered,w.expires,w.until_rule,w.groups,w.reason,w.drain_until,w.incomplete,t.poll,w.script FROM watches w JOIN targets t ON w.target_id=t.id";
 
 fn watch(row: &Row<'_>) -> rusqlite::Result<Watch> {
     let poll: PollState = json(row, 10)?;
@@ -40,6 +47,7 @@ fn watch(row: &Row<'_>) -> rusqlite::Result<Watch> {
         id: row.get(0)?,
         target: json(row, 1)?,
         consumer: row.get(2)?,
+        script: row.get(11)?,
         registered_at: row.get(3)?,
         expires_at: row.get(4)?,
         until: json(row, 5)?,
@@ -167,6 +175,7 @@ impl Store {
             ttl,
             until,
             groups,
+            script,
         } = subscription;
         consumer(to)?;
         ensure!(
@@ -215,13 +224,20 @@ impl Store {
                 params![name, target.id],
             )?;
         }
-        let existing: Option<i64> = tx.query_row("SELECT id FROM watches WHERE target_id=?1 AND consumer=?2 AND ended IS NULL AND reason IS NULL", params![target.id,to], |r| r.get(0)).optional()?;
-        let id = if let Some(id) = existing {
+        let existing: Option<(i64, Option<String>)> = tx.query_row(
+            "SELECT id,script FROM watches WHERE target_id=?1 AND consumer=?2 AND ended IS NULL AND reason IS NULL",
+            params![target.id,to], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        let id = if let Some((id, saved)) = existing {
+            ensure!(
+                saved.as_deref() == script,
+                "this consumer already has a watch with a different recipient"
+            );
             id
         } else {
             // An explicit new registration can replace a draining watch without dropping its inbox.
             tx.execute("UPDATE watches SET ended=?3, drain_until=NULL, incomplete=1 WHERE target_id=?1 AND consumer=?2 AND ended IS NULL AND reason IS NOT NULL", params![target.id,to,at])?;
-            tx.execute("INSERT INTO watches(target_id,consumer,registered,expires,until_rule,groups) VALUES (?1,?2,?3,?4,?5,?6)", params![target.id,to,at,at+ttl,serde_json::to_string(&until)?,serde_json::to_string(groups)?])?;
+            tx.execute("INSERT INTO watches(target_id,consumer,registered,expires,until_rule,groups,script) VALUES (?1,?2,?3,?4,?5,?6,?7)", params![target.id,to,at,at+ttl,serde_json::to_string(&until)?,serde_json::to_string(groups)?,script])?;
             tx.last_insert_rowid()
         };
         let item = tx.query_row(&format!("{WATCH} WHERE w.id=?1"), [id], watch)?;
@@ -387,6 +403,27 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn script_pending(&self, id: i64) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deliveries d JOIN watches w ON w.id=d.watch_id
+             WHERE d.id=?1 AND d.acked IS NULL AND w.script IS NOT NULL AND w.reason IS NOT 'removed')",
+            [id], |row| row.get(0),
+        )?)
+    }
+
+    /// Check manual ACK and removal before preparing input. A terminal watch can
+    /// still deliver its closing event after its last poll retires it.
+    pub(crate) fn script_delivery(&self, id: i64) -> Result<Option<(String, Delivery)>> {
+        let recipient = self.0.query_row(
+            "SELECT w.script,d.consumer FROM deliveries d JOIN watches w ON w.id=d.watch_id
+             WHERE d.id=?1 AND d.acked IS NULL AND w.script IS NOT NULL AND w.reason IS NOT 'removed'",
+            [id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        ).optional()?;
+        recipient
+            .map(|(path, to)| self.show(id, &to).map(|(item, _)| (path, item)))
+            .transpose()
+    }
+
     pub fn has_fact(&self, target: &str, key: &str) -> Result<bool> {
         Ok(self.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM events WHERE target_id=?1 AND key=?2)",
@@ -404,7 +441,7 @@ impl Store {
         terminal_state: Option<(State, i64)>,
         finish_sweep: bool,
         at: i64,
-    ) -> Result<()> {
+    ) -> Result<Vec<i64>> {
         self.expire(at)?;
         let tx = self.0.transaction()?;
         if !tx.query_row(
@@ -412,13 +449,14 @@ impl Store {
             params![job.target.id, job.generation],
             |row| row.get::<_, bool>(0),
         )? {
-            return Ok(());
+            return Ok(vec![]);
         }
+        let mut scripts = Vec::new();
         let mut start_final_sweep = false;
         // On the same provider timestamp, order content before a terminal state change.
         facts.sort_by_key(|f| (f.source_at.unwrap_or(at), f.kind.terminal().is_some()));
         let items = {
-            let mut stmt = tx.prepare("SELECT id,registered,expires,until_rule,groups,cutoff FROM watches WHERE target_id=?1 AND ended IS NULL ORDER BY id")?;
+            let mut stmt = tx.prepare("SELECT id,registered,expires,until_rule,groups,cutoff,script IS NOT NULL FROM watches WHERE target_id=?1 AND ended IS NULL ORDER BY id")?;
             stmt.query_map([&job.target.id], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -427,6 +465,7 @@ impl Store {
                     json::<Until>(r, 3)?,
                     json::<Vec<Group>>(r, 4)?,
                     r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, bool>(6)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
@@ -446,7 +485,7 @@ impl Store {
                 new_events.insert(fact.key.as_str(), tx.last_insert_rowid());
             }
         }
-        for (id, start, expiry, until, groups, prior_cutoff) in items {
+        for (id, start, expiry, until, groups, prior_cutoff, scripted) in items {
             let terminal = if prior_cutoff.is_some() {
                 None
             } else {
@@ -471,7 +510,10 @@ impl Store {
                     continue;
                 }
                 if let Some(event) = new_events.get(fact.key.as_str()) {
-                    tx.execute("INSERT OR IGNORE INTO deliveries(watch_id,event_id,consumer) SELECT w.id,?2,w.consumer FROM watches w WHERE w.id=?1", params![id,event])?;
+                    let inserted = tx.execute("INSERT OR IGNORE INTO deliveries(watch_id,event_id,consumer) SELECT w.id,?2,w.consumer FROM watches w WHERE w.id=?1", params![id,event])?;
+                    if scripted && inserted > 0 {
+                        scripts.push(tx.last_insert_rowid());
+                    }
                 }
             }
             if let Some((state, ts)) = terminal {
@@ -509,7 +551,7 @@ impl Store {
             params![job.target.id, serde_json::to_string(&poll)?],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(scripts)
     }
 }
 
@@ -615,6 +657,50 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(store.active(None, 1032).unwrap(), 0);
+    }
+
+    #[test]
+    fn manual_ack_or_removal_retires_a_queued_script_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("test")).unwrap();
+        let target = target();
+        let mut recipients = Vec::new();
+        for path in ["/first", "/second"] {
+            let to = crate::script::consumer(path).unwrap();
+            store
+                .add(
+                    &target,
+                    "alice/demo#5",
+                    Subscription::new(&to, 120, Until::Expiry, &[]).with_script(path),
+                    1000,
+                )
+                .unwrap();
+            recipients.push(to);
+        }
+        let job = store.jobs(1001).unwrap().remove(0);
+        let facts = vec![Fact {
+            key: "comment".into(),
+            kind: EventKind::CommentCreated,
+            source_at: Some(1001),
+            node_id: None,
+            details: value!({}),
+        }];
+        let scripts = store.save(&job, facts.clone(), None, false, 1002).unwrap();
+        assert_eq!(scripts.len(), 2);
+        assert!(scripts.iter().all(|&id| store.script_pending(id).unwrap()));
+        assert!(
+            store
+                .save(&job, facts, None, false, 1002)
+                .unwrap()
+                .is_empty()
+        );
+        store.ack(&scripts[..1], &recipients[0], 1002).unwrap();
+        assert!(store.remove("alice/demo#5", &recipients[1], 1002).unwrap());
+        assert!(scripts.iter().all(|&id| !store.script_pending(id).unwrap()));
+        assert_eq!(
+            store.inbox(&recipients[1], 0, 100, false).unwrap()[0].id,
+            scripts[1]
+        );
     }
 
     #[test]

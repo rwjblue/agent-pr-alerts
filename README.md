@@ -128,6 +128,42 @@ history. If nothing is showing up, run `agent-pr-alerts doctor` and check that
 the target has had a successful scan. To test delivery, wait for that scan,
 then post a new comment yourself on a PR or issue you control.
 
+## Run a script when an alert arrives
+
+Use `--script` instead of `--consumer` to deliver alerts to a local
+executable, even after you close the terminal. For example, save this as
+`/absolute/path/to/callback` and make it executable with `chmod +x`:
+
+```sh
+#!/bin/sh
+/bin/cat >> /absolute/path/to/my-alerts.jsonl
+```
+
+Replace both example paths with paths you control, then run:
+
+```sh
+agent-pr-alerts watch add 'OWNER/REPO#42' --events ci --script /absolute/path/to/callback
+agent-pr-alerts watch list --script /absolute/path/to/callback
+agent-pr-alerts events inbox --script /absolute/path/to/callback --history
+agent-pr-alerts watch remove 'OWNER/REPO#42' --script /absolute/path/to/callback
+```
+
+Use an absolute executable path. There are no command arguments: the script
+gets one versioned delivery JSON record on stdin, without comment or review
+bodies. It runs from `/` with an empty environment and discarded output.
+Use an executable wrapper if your notifier needs fixed arguments, more
+environment, or a log of its own. Only run code you trust as your user,
+and treat event text as untrusted data.
+
+A successful launch counts as delivery; Agent PR Alerts doesn't wait for or
+inspect exit status. It doesn't rerun old deliveries. If it can't launch a
+script or the dispatcher is busy, the alert stays unread. Detached service
+diagnostics are in `startup.log` in the state directory. Use the same
+`--script` path on inbox commands even if you've removed the executable;
+omit `--history` to see only unread alerts. Removing the watch or stopping
+the service prevents new handoffs. A launch already in progress can finish,
+and a running script is left alone.
+
 ## Watch for PR merge conflicts
 
 Default PR watches include merge conflicts. To get only conflict alerts:
