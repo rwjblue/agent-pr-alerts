@@ -6,7 +6,6 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import type { TestContext } from "node:test";
 
 const exec = promisify(execFile);
 export const cliPath = process.env.AGENT_PR_ALERTS_TEST_BIN ?? resolve(process.env.CARGO_TARGET_DIR ?? "target", "debug", "agent-pr-alerts");
@@ -107,7 +106,10 @@ export interface Delivery {
   source_at: number | null; observed_at: number; details: Record<string, unknown>; acked: boolean;
 }
 
-export async function fixture(t: TestContext) {
+type FixtureContext = { after(fn: () => void | Promise<void>): void; diagnostic(message: string): void };
+type FixtureOptions = { binary?: string; baseEnv?: NodeJS.ProcessEnv };
+
+export async function fixture(t: FixtureContext, { binary = cliPath, baseEnv = process.env }: FixtureOptions = {}) {
   const dir = await mkdtemp("/tmp/apa-fixture-");
   const clock = join(dir, "clock");
   const targets = new Map<number, Target>();
@@ -136,11 +138,11 @@ export async function fixture(t: TestContext) {
   await new Promise<void>((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
   const address = server.address();
   assert(address && typeof address !== "string");
-  const env = { ...process.env, AGENT_PR_ALERTS_STATE_DIR: dir, AGENT_PR_ALERTS_TEST_API: `http://127.0.0.1:${address.port}`,
-    AGENT_PR_ALERTS_TEST_CLOCK: clock, AGENT_PR_ALERTS_BIN: cliPath, NO_PROXY: "127.0.0.1" };
+  const env = { ...baseEnv, AGENT_PR_ALERTS_STATE_DIR: dir, AGENT_PR_ALERTS_TEST_API: `http://127.0.0.1:${address.port}`,
+    AGENT_PR_ALERTS_TEST_CLOCK: clock, AGENT_PR_ALERTS_BIN: binary, NO_PROXY: "127.0.0.1" };
   await writeFile(clock, String(at));
 
-  const run = async (args: string[], budget = 25_000, overrides: NodeJS.ProcessEnv = env) => (await exec(cliPath, args, { env: overrides, timeout: budget })).stdout;
+  const run = async (args: string[], budget = 25_000, overrides: NodeJS.ProcessEnv = env) => (await exec(binary, args, { env: overrides, timeout: budget })).stdout;
   const invoke = async (args: string[], budget = 9_000) => {
     const deadline = performance.now() + budget;
     for (;;) {
