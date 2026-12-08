@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import sourceExtension from "../packages/pi/index.ts";
-import { createdTarget, isCommitTarget } from "../packages/pi/recognize.ts";
+import { createdTarget, createdToolTarget, isCommitTarget } from "../packages/pi/recognize.ts";
 import { parseDelivery } from "../packages/pi/client.ts";
 import { check, comment, epoch, eventually, fixture } from "./github-fixture.ts";
 
@@ -38,6 +38,62 @@ test("recognizes only an unambiguous direct successful create candidate", () => 
   }
   assert.equal(parseDelivery({ version: 1, target_url: prUrl, id: 1, consumer: "pi:b", kind: "closed" }, "pi:a"), undefined);
   assert.equal(parseDelivery({ version: 2, target_url: prUrl, id: 1, consumer: "pi:a", kind: "closed" }, "pi:a"), undefined);
+});
+
+const directCreate = (command: string, output: string, isError = false) => ({
+  toolName: "bash", isError, input: { command }, content: [{ type: "text", text: output }],
+});
+const mcpCreate = (url: string) => ({
+  toolName: "mcp__github_work__create_pull_request", isError: false,
+  input: { owner: "acme", repo: "demo", head: "feature", base: "main", title: "Demo" },
+  content: [{ type: "text", text: JSON.stringify({ id: "123", url }) }],
+  structuredContent: { structuredContent: { id: "123", html_url: url } },
+});
+
+test("recognizes a continued gh create, quoted variables, and RTK's pass-through", () => {
+  const command = 'gh pr create --repo "$repo" \\\n  --draft --title "Draft" --body-file "$body_file"\n';
+  assert.equal(createdTarget(command, prUrl), prUrl);
+  assert.equal(createdTarget(`rtk bypass ${command}`, prUrl), prUrl);
+  assert.equal(createdTarget('gh pr create --body-file "${body_file}"', prUrl), prUrl);
+  for (const unsupported of [`${command}echo fake`, 'gh pr "$action"', 'gh pr create --body-file $(mktemp)',
+    'gh pr create --body-file "$files"; echo fake', 'gh pr create --body-file "${file:-default}"',
+    'gh pr create --body-file "$body_file"\\\n-suffix', 'rtk gh pr create']) {
+    assert.equal(createdTarget(unsupported, prUrl), undefined, unsupported);
+  }
+});
+
+test("recognizes a GitHub REST pull request POST, not a lookup or arbitrary output", () => {
+  const result = JSON.stringify({ html_url: prUrl, number: 1, body: 'Unrelated: https://github.com/elsewhere/other/pull/5' });
+  const post = "gh api -X POST repos/acme/demo/pulls --input /tmp/body.json";
+  assert.equal(createdTarget(post, result), prUrl);
+  assert.equal(createdTarget("gh api repos/acme/demo/pulls -f 'title=Create PR' -f head=feature -f base=main", result), prUrl);
+  assert.equal(createdTarget('gh api repos/acme/demo/pulls --input "$body_file" --method=POST --jq .html_url', prUrl), prUrl);
+  for (const invalid of ["gh api repos/acme/demo/pulls", `${post} --method GET`, post.replace("POST", "GET"),
+    post.replace("acme/demo", "other/repo"), post.replace("pulls", "pulls/1"), `${post} --hostname ghe.example`,
+    `${post} --jq .body`, `${post} | jq .html_url`]) {
+    assert.equal(createdTarget(invalid, result), undefined, invalid);
+  }
+  for (const invalid of [prUrl, `[${result}]`, JSON.stringify({ html_url: prUrl, number: 5 })]) {
+    assert.equal(createdTarget(post, invalid), undefined, invalid);
+  }
+});
+
+test("uses successful Bash and GitHub MCP create results, not parent output, errors, or unsubmitted forms", () => {
+  const bash = directCreate("gh pr create", prUrl);
+  const successful = { output: prUrl, exit_code: 0, truncated: false };
+  assert.equal(createdToolTarget({ ...bash, structuredContent: successful, content: [] }), prUrl);
+  assert.equal(createdToolTarget({ ...bash, structuredContent: { ...successful, exit_code: 1 } }), undefined);
+  assert.equal(createdToolTarget({ ...bash, structuredContent: { ...successful, truncated: true } }), undefined);
+  assert.equal(createdToolTarget({ ...bash, toolName: "codemode" }), undefined);
+  const mcp = mcpCreate(prUrl);
+  assert.equal(createdToolTarget(mcp), prUrl);
+  assert.equal(createdToolTarget({ ...mcp, structuredContent: {}, content: mcp.content }), prUrl);
+  assert.equal(createdToolTarget({ ...mcp, structuredContent: { isError: true } }), undefined);
+  assert.equal(createdToolTarget({ ...mcp, isError: true }), undefined);
+  assert.equal(createdToolTarget({ ...mcp, toolName: "mcp__github__pull_request_read" }), undefined);
+  assert.equal(createdToolTarget({ ...mcp, input: { ...mcp.input, repo: "other" } }), undefined);
+  assert.equal(createdToolTarget({ ...mcp, structuredContent: { structuredContent: { status: "awaiting_user_submission" } } }), undefined);
+  assert.equal(createdToolTarget(mcpCreate(issueUrl)), undefined);
 });
 
 function harness(dir: string, id: string, entries: unknown[] = []) {
@@ -119,9 +175,58 @@ test("Pi can register, read, and acknowledge a numbered watch", { timeout: 35_00
   assert.deepEqual(await f.inbox("pi:compat"), []);
 });
 
-test("Pi scopes to the saved chat; opts in to create, resumes backlog, and does not inherit a fork", { timeout: 35_000 }, async t => {
+test("Pi auto-watches PR creations by default, with chat and profile opt-outs", { timeout: 35_000 }, async t => {
   const f = await fixture(t);
-  useFixtureEnv(t, f);
+  useFixtureEnv(t, f, { AGENT_PR_ALERTS_AUTO_WATCH: undefined });
+  const a = harness(f.dir, "auto");
+  const optOut = harness(f.dir, "opt-out");
+  const apiUrl = "https://github.com/acme/demo/pull/3";
+  const mcpUrl = "https://github.com/acme/demo/pull/5";
+  for (const chat of [a, optOut]) {
+    chat.save();
+    chat.emit("session_start");
+    t.after(() => { chat.emit("session_shutdown"); });
+  }
+  await a.command("auto status");
+  assert.match(a.notices.at(-1)!, /Auto-watch on for PRs in this chat/);
+  await optOut.command("auto off");
+  optOut.emit("session_shutdown");
+  optOut.emit("session_start");
+  await optOut.command("auto status");
+  assert.match(optOut.notices.at(-1)!, /Auto-watch off/);
+
+  const create = directCreate('gh pr create --body-file "$body_file"', prUrl);
+  optOut.emit("tool_result", create);
+  a.emit("tool_result", { ...create, toolName: "codemode" });
+  a.emit("tool_result", directCreate("gh issue create", issueUrl));
+  a.emit("tool_result", create);
+  a.emit("tool_result", directCreate("gh api -X POST repos/acme/demo/pulls", JSON.stringify({ html_url: apiUrl, number: 3 })));
+  a.emit("tool_result", { ...mcpCreate(mcpUrl), parentToolCallId: "script", toolCallId: "script/1" });
+  const list = (chat: string) => f.json<{ target: { number: number } }[]>("watch", "list", "--consumer", `pi:${chat}`);
+  const watched = await eventually(() => list("auto"), rows => rows.length === 3);
+  assert.deepEqual(watched.map(row => row.target.number).sort(), [1, 3, 5]);
+  assert.deepEqual(await list("opt-out"), []);
+  await optOut.command("auto default");
+  optOut.emit("tool_result", mcpCreate(mcpUrl));
+  await eventually(() => list("opt-out"), rows => rows.length === 1 && rows[0].target.number === 5);
+
+  process.env.AGENT_PR_ALERTS_AUTO_WATCH = "off";
+  const profile = harness(f.dir, "profile-off");
+  profile.save();
+  profile.emit("session_start");
+  t.after(() => { profile.emit("session_shutdown"); });
+  await profile.command("auto status");
+  assert.match(profile.notices.at(-1)!, /Auto-watch off/);
+  profile.emit("tool_result", create);
+  assert.deepEqual(await list("profile-off"), []);
+  await profile.command("auto on");
+  profile.emit("tool_result", create);
+  await eventually(() => list("profile-off"), rows => rows.length === 1 && rows[0].target.number === 1);
+});
+
+test("Pi scopes to the saved chat; opts in to issue creation, resumes backlog, and does not inherit a fork", { timeout: 35_000 }, async t => {
+  const f = await fixture(t);
+  useFixtureEnv(t, f, { AGENT_PR_ALERTS_AUTO_WATCH: undefined });
   const a = harness(f.dir, "a");
   const b = harness(f.dir, "b");
   const second = harness(f.dir, "a");
@@ -133,10 +238,7 @@ test("Pi scopes to the saved chat; opts in to create, resumes backlog, and does 
   assert.equal(f.requestLog.length, 0);
   a.save();
   await a.command(`watch ${prUrl}`);
-  const directCreate = (command: string, output: string, isError = false) => ({
-    toolName: "bash", isError, input: { command }, content: [{ type: "text", text: output }],
-  });
-  a.emit("tool_result", directCreate("gh issue create --title Demo", issueUrl)); // Off by default.
+  a.emit("tool_result", directCreate("gh issue create --title Demo", issueUrl)); // Issues still require opt-in.
   await a.command("auto on");
   a.emit("tool_result", directCreate("gh issue create --title Demo", issueUrl, true));
   a.emit("tool_result", directCreate("gh issue view 2", issueUrl));
@@ -184,8 +286,8 @@ test("Pi scopes to the saved chat; opts in to create, resumes backlog, and does 
   fork.emit("session_start");
   await resume.command("auto status");
   await fork.command("auto status");
-  assert(resume.notices.some(n => n.includes("Auto-watch on")));
-  assert(fork.notices.some(n => n.includes("Auto-watch off")));
+  assert(resume.notices.some(n => n.includes("Auto-watch on for PRs and issues")));
+  assert(fork.notices.some(n => n.includes("Auto-watch on for PRs in this chat")));
   await eventually(() => resume.stats.get("agent-pr-alerts"), state => state === "PR alerts: 1 unread");
   assert.equal(resume.turns.length, 0, "resume doesn't wake for unread backlog");
   assert.equal(fork.stats.get("agent-pr-alerts"), undefined);

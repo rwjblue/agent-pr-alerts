@@ -90,7 +90,7 @@ The bootstrap `hello` is separate from application RPC. A normal call sends `hel
 | `service stop` | `stop` on existing service only | Persists **user** pause and stops polling; watches/ACKs remain. Does not spawn. Not the same as `prepare_upgrade`. |
 | `service run` | No application RPC | Debug foreground start takes both ownership locks and serves the socket if no service is running. Internal detached invocation starts the elected replacement daemon, not a separate public path. |
 | `skill show`, `skill install`, `--help`, `--version` | None | Bundled text, local skill files or binary metadata only. |
-| Pi slash commands/tools and opt-in auto-watch | CLI commands above with `--consumer pi:<saved-session-id>` | Watch/unwatch/list/ack go to their CLI equivalents. Inbox UI reads `inbox`, then `show`, then `ack` only on confirmation. Pi auto on/off/status is session-local; wake refresh uses `snapshot`. No second daemon control implementation in Pi. |
+| Pi slash commands/tools and auto-watch | CLI commands above with `--consumer pi:<saved-session-id>` | Watch/unwatch/list/ack go to their CLI equivalents. Inbox UI reads `inbox`, then `show`, then `ack` only on confirmation. PR auto-watch is on by default, with a launch default override and a saved-chat preference. Only recognized successful creation tool results qualify, including nested results. Wake refresh uses `snapshot`. No second daemon control implementation in Pi. |
 
 The independent poller reads due jobs from SQLite, fetches GitHub state, then commits deduplicated facts, per-consumer deliveries, and checkpoints together. It signals followers only after commit. Registration doesn't wait for a completed poll, and inbox reads don't initiate one themselves.
 
