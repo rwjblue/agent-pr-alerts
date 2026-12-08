@@ -120,8 +120,12 @@ fn check_private_dir(path: &Path) -> Result<()> {
 /// A snapshot coordinates an upgrade without waking an idle poller.
 pub async fn inbox_snapshot(paths: &Paths, to: &str, after: Option<i64>) -> Result<Value> {
     consumer(to)?;
-    if let Err(err) =
-        managed::ensure_ready(paths, Start::Snapshot, Instant::now() + managed::WAIT).await
+    if let Err(err) = managed::ensure_ready(
+        paths,
+        Start::Snapshot,
+        Instant::now() + managed::SNAPSHOT_WAIT,
+    )
+    .await
     {
         if err.downcast_ref::<tokio::time::error::Elapsed>().is_some() {
             return Ok(json!({"updating":true}));
@@ -1117,16 +1121,8 @@ async fn dispatch(
 }
 
 pub async fn request(paths: &Paths, start: Start, request: Request) -> Result<Option<Value>> {
-    let budget = managed::WAIT;
-    #[cfg(debug_assertions)]
-    let budget = if env::var_os("AGENT_PR_ALERTS_TEST_KILL_STARTUP_CALLER").is_some() {
-        // Let the test kill this caller at the gate rather than race its deadline.
-        managed::RECONNECT
-    } else {
-        budget
-    };
-    let Some((_, frame)) = dispatch(paths, start, request, Instant::now() + budget, false).await?
-    else {
+    let deadline = Instant::now() + managed::foreground_wait();
+    let Some((_, frame)) = dispatch(paths, start, request, deadline, false).await? else {
         return Ok(None);
     };
     match frame {
@@ -1144,7 +1140,7 @@ pub async fn follow(
     let budget = if reconnect {
         managed::RECONNECT
     } else {
-        managed::WAIT
+        managed::foreground_wait()
     };
     let Some((reader, frame)) = dispatch(
         paths,
@@ -1168,8 +1164,8 @@ pub async fn follow(
 }
 
 pub async fn status(paths: &Paths) -> Result<Value> {
-    let deadline = Instant::now() + managed::WAIT;
-    let served = timeout(managed::WAIT, managed::hello(paths))
+    let deadline = Instant::now() + managed::STATUS_WAIT;
+    let served = tokio::time::timeout_at(deadline, managed::hello(paths))
         .await
         .context("service status unavailable")??;
     let mut value = json!({"running":served.is_some()});
