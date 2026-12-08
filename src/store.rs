@@ -4,6 +4,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params, types::Typ
 use serde::de::DeserializeOwned;
 use std::{path::Path, time::Duration};
 
+pub mod migrations;
+
 pub struct Store(Connection);
 
 pub struct Subscription<'a> {
