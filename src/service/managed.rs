@@ -213,7 +213,7 @@ async fn elect(paths: &Paths, start: Start, deadline: Instant) -> Result<Ready> 
                 if let Some(dir) = test_barrier()
                     && env::var_os("AGENT_PR_ALERTS_TEST_LATE_CALLER").is_some()
                 {
-                    fs::write(dir.join("late"), "")?;
+                    fs::write(dir.join("late-parked"), "")?;
                 }
                 backoff().await;
                 continue;
@@ -486,9 +486,9 @@ pub(super) async fn replacement_lock(paths: &Paths, detached: bool) -> Result<(F
                 Ok(Some(ControlReply::Draining { .. })) if test_barrier().is_some() => {
                     let dir = test_barrier().expect("configured test barrier");
                     fs::write(dir.join("draining"), "")?;
-                    // Keep the election until the third CLI has entered;
-                    // no assertion depends on sampling A's 150 ms window.
-                    wait_for_fixture(&dir, "late").await;
+                    // Keep the election until the test observes the third
+                    // caller and publishes its new poll clock and data.
+                    wait_for_fixture(&dir, "release").await;
                 }
                 _ => (),
             }

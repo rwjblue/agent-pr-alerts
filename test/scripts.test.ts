@@ -58,7 +58,7 @@ exit 11
     const second = await f.json<{ id: number }>("watch", "add", watchTarget, "--script", bad);
     assert.notEqual(second.id, first.id);
     await f.add(1, "script:team"); // This was already a valid named inbox.
-    const ready = await eventually(f.status, s => s.active_watches === 3 && s.coverage[0]?.last_ok_at === epoch);
+    const ready = await f.waitForStatus(s => s.active_watches === 3 && s.coverage[0]?.last_ok_at === epoch);
     assert.equal(ready.targets, 1);
     assert.deepEqual(records(seen), [], "registration alone must not invoke the program");
 
@@ -134,7 +134,7 @@ test("script watches launch only for their effective event filter", timed, async
   assert.equal(filteredWatch.id, first.id);
   assert.deepEqual(filteredWatch.groups, ["ci"]);
   assert.deepEqual((await add(narrow)).groups, ["ci"]);
-  const ready = await eventually(f.status, s => s.active_watches === 2 && s.coverage[0]?.last_ok_at === epoch);
+  const ready = await f.waitForStatus(s => s.active_watches === 2 && s.coverage[0]?.last_ok_at === epoch);
   const at = ready.coverage[0].next_poll_at;
   f.target(1).timeline = [comment(1, at - 1)];
   f.target(1).checks = [check(1, "FAILURE", at - 1)];

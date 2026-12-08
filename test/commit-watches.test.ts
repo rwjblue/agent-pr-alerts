@@ -52,13 +52,13 @@ test("exact commit watches share polls within a repository, not across repositor
   assert.deepEqual((await f.json<Watch>("watch", "add", selector, "--consumer", "b", "--events", "all")).groups, ["ci"]);
   assert.deepEqual((await watches(f, "b"))[0].groups, ["ci"]);
   await f.cli("watch", "add", `fork/demo@${sha}`, "--consumer", "fork");
-  const status = await eventually(f.status, s => s.targets === 2 && s.active_watches === 3 && s.coverage.every(c => c.last_ok_at === epoch));
+  const status = await f.waitForStatus(s => s.targets === 2 && s.active_watches === 3 && s.coverage.every(c => c.last_ok_at === epoch));
   assert.match(await f.cli("watch", "list", "--consumer", "a"), /watching CI.*last scan/);
   assert.deepEqual(await f.inbox("a"), []); // A null rollup is healthy with nothing observed, not terminal.
   const at = Math.max(...status.coverage.map(c => c.next_poll_at));
   upstream.checks = [check(1, "FAILURE", at - 1)];
   await f.time(at);
-  const [event] = await eventually(() => f.inbox("a"), rows => rows.length === 1);
+  const [event] = await eventually(f.inboxProbe("a"), rows => rows.length === 1);
   assert.equal(event.target_url, url);
   assert.equal(event.details.commit_sha, sha);
   assert.equal(event.details.head_sha, undefined);
@@ -66,7 +66,7 @@ test("exact commit watches share polls within a repository, not across repositor
   const [other] = await f.inbox("b");
   assert.equal(other.event_id, event.event_id);
   assert.notEqual(other.id, event.id);
-  await eventually(f.status, s => s.coverage.every(c => c.last_ok_at === at));
+  await f.waitForStatus(s => s.coverage.every(c => c.last_ok_at === at));
   assert.deepEqual(await f.inbox("fork"), []);
   assert.deepEqual(f.requestLog.filter(q => q.at === at && q.query === "CommitChecks").flatMap(q => q.ids).sort(), ["repo:acme/demo", "repo:fork/demo"]);
   assert(!f.requestLog.some(q => ["Poll", "reviews", "comments", "Inline"].includes(q.query)));
@@ -76,7 +76,7 @@ test("exact commit watches share polls within a repository, not across repositor
   assert.equal((await f.inbox("b"))[0].id, other.id);
   assert.equal((await watches(f, "a"))[0].id, a.id);
   await f.time(a.expires_at);
-  await eventually(f.status, s => s.active_watches === 1);
+  await f.waitForStatus(s => s.active_watches === 1);
   assert.equal((await watches(f, "a", "--history"))[0].end_reason, "expired");
   assert.equal((await f.inbox("a"))[0].id, event.id);
 });
@@ -103,11 +103,11 @@ test("explicit landing watch follows post-merge CI after the PR watch ends", tim
   assert.deepEqual(await watches(f, "chat"), []);
 
   const ordinary = await f.add(1, "chat");
-  const initial = await eventually(f.status, s => s.coverage[0]?.last_ok_at === epoch);
+  const initial = await f.waitForStatus(s => s.coverage[0]?.last_ok_at === epoch);
   const at = initial.coverage[0].next_poll_at;
   Object.assign(pr, { state: "MERGED", mergedAt: iso(at - 1), mergeSha: sha });
   await f.time(at);
-  await eventually(f.status, s => s.active_watches === 0);
+  await f.waitForStatus(s => s.active_watches === 0);
   const [merged] = await f.inbox("chat");
   assert.equal(merged.kind, "merged");
   assert.equal(merged.watch_id, ordinary.id);
@@ -119,7 +119,7 @@ test("explicit landing watch follows post-merge CI after the PR watch ends", tim
   assert.deepEqual((await f.json<Watch>("watch", "add", prUrl, "--merge-commit", "--events", "all", "--consumer", "chat")).groups, ["ci"]);
   assert.equal((await f.json<Watch>("watch", "add", url, "--consumer", "chat")).id, commit.id);
   assert.equal((await f.json<{ removed: boolean }>("watch", "remove", prUrl, "--consumer", "chat")).removed, false);
-  await eventually(f.status, s => s.coverage.some(c => c.target === url && c.last_ok_at === at));
+  await f.waitForStatus(s => s.coverage.some(c => c.target === url && c.last_ok_at === at));
 
   // GitHub supplies the result SHA for squash and rebase too (the rebase tip only).
   for (const [number, hex] of [[7, "4"], [9, "5"]] as const) {
@@ -134,7 +134,7 @@ test("explicit landing watch follows post-merge CI after the PR watch ends", tim
   f.commit(pr.baseTip).checks = [check(2, "FAILURE", at + 2)];
   landing.checks = [check(3, "FAILURE", at + 75)];
   await f.time(at + 120);
-  const arrivals = await eventually(() => f.inbox("chat"), rows => rows.length === 2);
+  const arrivals = await eventually(f.inboxProbe("chat"), rows => rows.length === 2);
   const failure = arrivals.find(row => row.kind === "check_failed")!;
   assert.equal(failure.watch_id, commit.id);
   assert.equal(failure.target_url, url);
@@ -148,7 +148,7 @@ test("commit CI paginates, handles partial results and reruns, and survives rest
   commit.checks = Array.from({ length: 155 }, (_, i) => check(i, "SUCCESS", epoch - 60));
   commit.checks[2] = legacy(2, "ERROR", epoch - 60);
   await f.cli("watch", "add", url, "--consumer", "ci");
-  const ready = await eventually(f.status, s => s.coverage.some(c => c.last_ok_at === epoch && !c.ci_paging));
+  const ready = await f.waitForStatus(s => s.coverage.some(c => c.last_ok_at === epoch && !c.ci_paging));
   assert.deepEqual((await watches(f, "ci"))[0].failing_checks, ["legacy-2"]);
   assert.deepEqual(ready.coverage[0].failing_checks, ["legacy-2"]);
   assert.deepEqual(await f.inbox("ci"), []);
@@ -158,12 +158,12 @@ test("commit CI paginates, handles partial results and reruns, and survives rest
   commit.checks[151] = check(151, "FAILURE", at - 1);
   f.badCommitPage.add("acme/demo");
   await f.time(at);
-  await eventually(f.status, s => s.coverage[0]?.ci_error?.includes("commit checks inaccessible") === true);
+  await f.waitForStatus(s => s.coverage[0]?.ci_error?.includes("commit checks inaccessible") === true);
   assert.deepEqual(await f.inbox("ci"), []); // A success on a partial page isn't recovery.
   f.badCommitPage.clear();
   at += 61;
   await f.time(at);
-  const events = await eventually(() => f.inbox("ci"), rows => rows.length === 2);
+  const events = await eventually(f.inboxProbe("ci"), rows => rows.length === 2);
   assert.deepEqual(events.map(row => [row.kind, row.details.name]).sort(), [["check_failed", "job-151"], ["check_recovered", "legacy-2"]]);
   const failed = events.find(row => row.kind === "check_failed")!;
   await f.cli("events", "ack", String(failed.id), "--consumer", "ci");
@@ -175,7 +175,7 @@ test("commit CI paginates, handles partial results and reruns, and survives rest
   commit.checks[2] = legacy(2, "ERROR", at + 1);
   at += 180;
   await f.time(at);
-  await eventually(f.status, s => s.coverage[0]?.last_ok_at === at && !s.coverage[0].ci_paging);
+  await f.waitForStatus(s => s.coverage[0]?.last_ok_at === at && !s.coverage[0].ci_paging);
   const pending = await f.inbox("ci", "--history");
   assert.equal(pending.length, 3);
   assert.equal(pending.find(row => row.id === failed.id)!.acked, true);
@@ -185,7 +185,7 @@ test("commit CI paginates, handles partial results and reruns, and survives rest
   commit.checks[151] = check(151, "SUCCESS", at + 1);
   at += 180;
   await f.time(at);
-  const recovered = await eventually(() => f.inbox("ci", "--history"), rows => rows.length === 4);
+  const recovered = await eventually(f.inboxProbe("ci", "--history"), rows => rows.length === 4);
   assert.equal(recovered.filter(row => row.kind === "check_recovered" && row.details.name === "job-151").length, 1);
   assert(recovered.every(row => row.details.commit_sha === sha));
 });
