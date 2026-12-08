@@ -13,6 +13,7 @@ pub struct Subscription<'a> {
     pub ttl: i64,
     pub until: Until,
     pub groups: &'a [Group],
+    pub all_groups: bool,
     pub script: Option<&'a str>,
 }
 
@@ -23,8 +24,14 @@ impl<'a> Subscription<'a> {
             ttl,
             until,
             groups,
+            all_groups: false,
             script: None,
         }
+    }
+
+    pub fn with_explicit_all(mut self, all_groups: bool) -> Self {
+        self.all_groups = all_groups;
+        self
     }
 
     pub fn with_script(mut self, path: &'a str) -> Self {
@@ -43,15 +50,18 @@ const WATCH: &str = "SELECT w.id,t.target,w.consumer,w.registered,w.expires,w.un
 fn watch(row: &Row<'_>) -> rusqlite::Result<Watch> {
     let poll: PollState = json(row, 10)?;
     let failing_checks = poll.failing_checks().map(str::to_owned).collect();
+    let target: Target = json(row, 1)?;
+    let groups: Vec<Group> = json(row, 6)?;
+    let groups = target.kind.effective_groups(&groups).to_vec();
     Ok(Watch {
         id: row.get(0)?,
-        target: json(row, 1)?,
+        target,
         consumer: row.get(2)?,
         script: row.get(11)?,
         registered_at: row.get(3)?,
         expires_at: row.get(4)?,
         until: json(row, 5)?,
-        groups: json(row, 6)?,
+        groups,
         end_reason: row.get(7)?,
         finalizing_until: row.get(8)?,
         final_incomplete: row.get(9)?,
@@ -175,6 +185,7 @@ impl Store {
             ttl,
             until,
             groups,
+            all_groups,
             script,
         } = subscription;
         consumer(to)?;
@@ -191,8 +202,21 @@ impl Store {
             "commit watches are CI-only and end at expiry or removal"
         );
         ensure!(
-            target.is_pull() || !groups.contains(&Group::Conflicts),
-            "--events conflicts is only valid for pull requests"
+            !all_groups || groups.is_empty(),
+            "use --events all by itself, not with other event groups"
+        );
+        let allowed = target.kind.event_groups();
+        let unsupported: Vec<_> = groups
+            .iter()
+            .copied()
+            .filter(|group| !allowed.contains(group))
+            .collect();
+        ensure!(
+            unsupported.is_empty(),
+            "event groups not supported for {}: {}; allowed groups: {} (or all)",
+            target.url(),
+            group_names(&unsupported),
+            group_names(allowed),
         );
         self.expire(at)?;
         let tx = self.0.transaction()?;
@@ -224,15 +248,25 @@ impl Store {
                 params![name, target.id],
             )?;
         }
-        let existing: Option<(i64, Option<String>)> = tx.query_row(
-            "SELECT id,script FROM watches WHERE target_id=?1 AND consumer=?2 AND ended IS NULL AND reason IS NULL",
-            params![target.id,to], |r| Ok((r.get(0)?, r.get(1)?)),
+        let existing: Option<(i64, Option<String>, Vec<Group>)> = tx.query_row(
+            "SELECT id,script,groups FROM watches WHERE target_id=?1 AND consumer=?2 AND ended IS NULL AND reason IS NULL",
+            params![target.id,to], |r| Ok((r.get(0)?, r.get(1)?, json(r, 2)?)),
         ).optional()?;
-        let id = if let Some((id, saved)) = existing {
+        let id = if let Some((id, saved_script, saved_groups)) = existing {
             ensure!(
-                saved.as_deref() == script,
+                saved_script.as_deref() == script,
                 "this consumer already has a watch with a different recipient"
             );
+            if all_groups || !groups.is_empty() {
+                let saved = target.kind.effective_groups(&saved_groups);
+                let requested = target.kind.effective_groups(groups);
+                ensure!(
+                    saved.iter().all(|group| requested.contains(group))
+                        && requested.iter().all(|group| saved.contains(group)),
+                    "watch #{id} already uses events: {}; remove it and re-add it to change the filter, or choose a separate recipient",
+                    group_names(saved),
+                );
+            }
             id
         } else {
             // An explicit new registration can replace a draining watch without dropping its inbox.
@@ -506,7 +540,12 @@ impl Store {
                 {
                     continue;
                 }
-                if !groups.is_empty() && !groups.contains(&fact.kind.group()) {
+                if !job
+                    .target
+                    .kind
+                    .effective_groups(&groups)
+                    .contains(&fact.kind.group())
+                {
                     continue;
                 }
                 if let Some(event) = new_events.get(fact.key.as_str()) {
@@ -638,7 +677,18 @@ mod tests {
             .unwrap();
         drop(store);
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.list("pi:a", true).unwrap()[0].id, first.id);
+        let listed = &store.list("pi:a", true).unwrap()[0];
+        assert_eq!(listed.id, first.id);
+        assert_eq!(listed.groups, [Group::Comments, Group::State]);
+        let saved: String = store
+            .0
+            .query_row(
+                "SELECT groups FROM watches WHERE id=?1",
+                [first.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, "[]", "listed defaults don't rewrite saved filters");
         assert!(
             store
                 .inbox("pi:a", 0, 100, true)

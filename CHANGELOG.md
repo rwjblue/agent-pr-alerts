@@ -7,6 +7,10 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- See which events a watch delivers in `watch add` and `watch list`. Use
+  `--events all` to explicitly choose all supported groups for the target.
+  ([#29](https://github.com/rwjblue/agent-pr-alerts/pull/29))
+
 - Use `watch add --script /absolute/path/to/callback` to run a local script
   when an alert arrives, even after closing the terminal. Alerts that can't
   be handed off stay unread in the script's inbox.
@@ -25,6 +29,13 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - Automatically watch PRs created in a saved Pi chat through `gh pr create`,
   `gh api`, or GitHub MCP. Use `/agent-pr-alerts auto off` to opt out of
   future auto-watches in that chat. ([#31](https://github.com/rwjblue/agent-pr-alerts/pull/31))
+
+### Fixed
+
+- Get an error if a watch can't deliver a requested event group, or if you
+  try to change the filter on an active watch by adding it again. Remove and
+  re-add the watch to change its filter.
+  ([#29](https://github.com/rwjblue/agent-pr-alerts/pull/29))
 
 ## [0.1.3] - 2026-12-07
 

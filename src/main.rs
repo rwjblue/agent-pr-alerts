@@ -5,7 +5,10 @@ use agent_pr_alerts::{
     service::{self, Paths, Start},
 };
 use anyhow::{Result, bail, ensure};
-use clap::{Args, Parser, Subcommand};
+use clap::{
+    Args, Parser, Subcommand, ValueEnum,
+    builder::{PossibleValue, PossibleValuesParser, TypedValueParser},
+};
 use serde_json::{Value, json};
 use std::{
     io::{self, Write},
@@ -92,6 +95,27 @@ impl Recipient {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EventFilter {
+    All,
+    Group(Group),
+}
+
+fn event_filter_parser() -> impl TypedValueParser<Value = EventFilter> {
+    let values = std::iter::once(PossibleValue::new("all")).chain(
+        Group::value_variants()
+            .iter()
+            .filter_map(ValueEnum::to_possible_value),
+    );
+    PossibleValuesParser::new(values).map(|name| {
+        if name == "all" {
+            EventFilter::All
+        } else {
+            EventFilter::Group(Group::from_str(&name, false).expect("validated event group"))
+        }
+    })
+}
+
 #[derive(Subcommand)]
 enum WatchCommand {
     /// Watch a GitHub PR, issue, or commit URL, owner/repo#number, or owner/repo@SHA.
@@ -111,9 +135,9 @@ enum WatchCommand {
         /// Watch the actual landing commit of an already-merged PR instead of the PR.
         #[arg(long)]
         merge_commit: bool,
-        /// Restrict notices to these groups; default is all applicable groups.
-        #[arg(long, value_enum, value_delimiter = ',')]
-        events: Vec<Group>,
+        /// Restrict notices to these groups. Omit this flag or use `all` alone for all applicable groups.
+        #[arg(long, value_parser = event_filter_parser(), value_delimiter = ',')]
+        events: Vec<EventFilter>,
         #[arg(long)]
         json: bool,
     },
@@ -261,10 +285,11 @@ fn watch_line(w: &Watch) -> String {
         "initializing".into()
     };
     let mut s = format!(
-        "#{} {} [{status}] until {}",
+        "#{} {} [{status}] until {}; events: {}",
         w.id,
         w.target.url(),
-        model::iso(w.expires_at)
+        model::iso(w.expires_at),
+        model::group_names(w.target.kind.effective_groups(&w.groups)),
     );
     if w.target.commit_sha().is_some()
         && let Some(at) = w.last_ok_at
@@ -354,6 +379,18 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                         "--merge-commit requires a pull request"
                     );
                 }
+                let all_groups = events.iter().any(|event| matches!(event, EventFilter::All));
+                ensure!(
+                    !all_groups || events.len() == 1,
+                    "use --events all by itself, not with other event groups"
+                );
+                let groups: Vec<_> = events
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        EventFilter::Group(group) => Some(group),
+                        EventFilter::All => None,
+                    })
+                    .collect();
                 let commit = merge_commit || matches!(selector.selection, Selection::Commit(_));
                 if commit {
                     ensure!(
@@ -361,12 +398,14 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                         "commit watches only support --until expiry"
                     );
                     ensure!(
-                        events.iter().all(|&group| group == Group::Ci),
-                        "commit watches only support --events ci"
+                        groups.iter().all(|&group| group == Group::Ci),
+                        "commit watches only support --events ci or --events all"
                     );
                     ensure!(
-                        !consumer.starts_with("pi:") || matches!(events.as_slice(), [Group::Ci]),
-                        "This Pi extension cannot display commit alerts. Update the Pi package first (manual registration for a compatible Pi inbox requires --events ci)."
+                        !consumer.starts_with("pi:")
+                            || all_groups
+                            || matches!(groups.as_slice(), [Group::Ci]),
+                        "This Pi extension cannot display commit alerts. Update the Pi package first (manual registration for a compatible Pi inbox requires --events ci or --events all)."
                     );
                 }
                 let request = if let Some(script) = recipient.script {
@@ -376,7 +415,8 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                         script,
                         ttl,
                         until,
-                        groups: events,
+                        groups,
+                        all_groups,
                         merge_commit,
                     }
                 } else if commit {
@@ -392,7 +432,8 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                         consumer,
                         ttl,
                         until: until.unwrap_or_default(),
-                        groups: events,
+                        groups,
+                        all_groups,
                     }
                 };
                 let value = required(&p, Start::Resume, request).await?;

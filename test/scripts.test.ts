@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { promisify } from "node:util";
-import { cliPath, comment, epoch, eventually, fixture, iso, type Delivery } from "./github-fixture.ts";
+import { check, cliPath, comment, epoch, eventually, fixture, iso, type Delivery } from "./github-fixture.ts";
 
 const exec = promisify(execFile);
 const timed = { timeout: 35_000 };
@@ -115,6 +115,33 @@ exit 11
   } finally {
     await writeFile(release, "");
   }
+});
+
+test("script watches launch only for their effective event filter", timed, async t => {
+  const f = await fixture(t);
+  const broad = join(f.dir, "broad");
+  const narrow = join(f.dir, "narrow");
+  const output = (script: string) => `${script}.jsonl`;
+  for (const script of [broad, narrow]) {
+    await writeFile(script, `#!/bin/sh\n/bin/cat >> '${output(script)}'\n`, { mode: 0o700 });
+  }
+  const add = (script: string, ...args: string[]) => f.json<{ id: number; groups: string[] }>("watch", "add", watchTarget, "--script", script, ...args);
+  const defaults = await add(broad);
+  assert.deepEqual(defaults.groups, ["comments", "reviews", "ci", "state", "conflicts"]);
+  assert.equal((await add(broad, "--events", "all")).id, defaults.id);
+  assert.deepEqual((await add(narrow, "--events", "ci")).groups, ["ci"]);
+  await assert.rejects(add(narrow, "--events", "all"), /already uses events: ci/);
+  const ready = await eventually(f.status, s => s.active_watches === 2 && s.coverage[0]?.last_ok_at === epoch);
+  const at = ready.coverage[0].next_poll_at;
+  f.target(1).timeline = [comment(1, at - 1)];
+  f.target(1).checks = [check(1, "FAILURE", at - 1)];
+  await f.time(at);
+  const actions = await eventually(() => records(output(broad)), rows => rows.length === 2);
+  assert.deepEqual(actions.map(row => row.kind).sort(), ["check_failed", "comment_created"]);
+  const filtered = await eventually(() => records(output(narrow)), rows => rows.length >= 1);
+  assert.deepEqual(filtered.map(row => row.kind), ["check_failed"]);
+  const history = await f.json<Delivery[]>("events", "inbox", "--script", narrow, "--history");
+  assert.deepEqual(history.map(row => row.kind), ["check_failed"]);
 });
 
 test("an otherwise compatible older daemon cannot silently register an ordinary watch", timed, async () => {

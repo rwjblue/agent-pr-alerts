@@ -41,7 +41,7 @@ test("conflict episodes survive inconclusive results and restarts, and can recur
     await f.add(1, consumer, "--until", "expiry", ...args);
   }
   await f.add(2, "issue");
-  await assert.rejects(f.add(2, "invalid", "--events", "conflicts"), /only valid for pull requests/);
+  await assert.rejects(f.add(2, "invalid", "--events", "conflicts"), /conflicts; allowed groups: comments, state/);
   await assert.rejects(f.cli("watch", "add", `acme/demo@${"a".repeat(40)}`, "--events", "conflicts"), /only support --events ci/);
   const coverage = async () => (await f.status()).coverage.find(row => row.target === url);
   await eventually(coverage, row => row?.last_ok_at === epoch);

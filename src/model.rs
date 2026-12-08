@@ -241,6 +241,30 @@ pub enum TargetKind {
     },
 }
 
+impl TargetKind {
+    pub fn event_groups(&self) -> &'static [Group] {
+        match self {
+            Self::Pull { .. } => &[
+                Group::Comments,
+                Group::Reviews,
+                Group::Ci,
+                Group::State,
+                Group::Conflicts,
+            ],
+            Self::Issue { .. } => &[Group::Comments, Group::State],
+            Self::Commit { .. } => &[Group::Ci],
+        }
+    }
+
+    pub fn effective_groups<'a>(&self, groups: &'a [Group]) -> &'a [Group] {
+        if groups.is_empty() {
+            self.event_groups()
+        } else {
+            groups
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
     pub id: String,
@@ -326,6 +350,16 @@ pub enum Group {
     Ci,
     State,
     Conflicts,
+}
+
+pub fn group_names(groups: &[Group]) -> String {
+    use clap::ValueEnum;
+    groups
+        .iter()
+        .filter_map(ValueEnum::to_possible_value)
+        .map(|value| value.get_name().to_owned())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -64,9 +64,9 @@ The bootstrap `hello` is separate from application RPC. A normal call sends `hel
 
 | CLI | Application RPC | Happy path |
 | --- | --- | --- |
-| `watch add` for PR/issue | `add {target, consumer, ttl, until, groups}` (resume) | Daemon checks GitHub actor and resolves the selector, then commits the consumer's watch and signals the scheduler. Returns the committed watch ID. An already-active identical target/consumer keeps its original TTL. |
+| `watch add` for PR/issue | `add {target, consumer, ttl, until, groups, all_groups?}` (resume) | Daemon checks GitHub actor and resolves the selector, then commits the consumer's watch and signals the scheduler. Returns the committed watch ID. An already-active target/consumer keeps its original TTL and filter; an explicitly different filter is rejected. |
 | `watch add` for SHA or `--merge-commit` | `add_commit {target, consumer, ttl, merge_commit}` (resume) | Daemon resolves the exact commit or the recorded landing commit, commits a CI-only watch, and returns its ID. Never reinterpret this as `add` on an older daemon. |
-| `watch add --script PATH` | `add_script {target, script, ttl, until, groups, merge_commit}` (resume) | Stores the path on the watch and scopes deliveries by an internal key derived from that exact absolute path. Older daemons must not accept it as an ordinary watch. |
+| `watch add --script PATH` | `add_script {target, script, ttl, until, groups, all_groups?, merge_commit}` (resume) | Stores the path on the watch and scopes deliveries by an internal key derived from that exact absolute path. Older daemons must not accept it as an ordinary watch. |
 | `watch list [--history]` | `list {consumer, history}` (existing) | Daemon queries saved watches and status for this consumer; renders active watches or includes history. No GitHub request. |
 | `watch remove` | `remove {target, consumer}` (existing) | Daemon resolves the saved alias or ID locally and commits the removal. Future polling for that watch stops; inbox deliveries remain. `removed:false` is an authoritative no-match, not a timeout fallback. |
 
@@ -91,6 +91,8 @@ The bootstrap `hello` is separate from application RPC. A normal call sends `hel
 | `service run` | No application RPC | Debug foreground start takes both ownership locks and serves the socket if no service is running. Internal detached invocation starts the elected replacement daemon, not a separate public path. |
 | `skill show`, `skill install`, `--help`, `--version` | None | Bundled text, local skill files or binary metadata only. |
 | Pi slash commands/tools and auto-watch | CLI commands above with `--consumer pi:<saved-session-id>` | Watch/unwatch/list/ack go to their CLI equivalents. Inbox UI reads `inbox`, then `show`, then `ack` only on confirmation. PR auto-watch is on by default, with a launch default override and a saved-chat preference. Only recognized successful creation tool results qualify, including nested results. Wake refresh uses `snapshot`. No second daemon control implementation in Pi. |
+
+An empty stored `groups` array means the target's default groups; watch responses report the effective list. An optional `all_groups: true` request distinguishes explicit `--events all` from an omitted filter when re-adding an active watch. Neither case requires a new storage format.
 
 The independent poller reads due jobs from SQLite, fetches GitHub state, then commits deduplicated facts, per-consumer deliveries, and checkpoints together. It signals followers only after commit. Registration doesn't wait for a completed poll, and inbox reads don't initiate one themselves.
 

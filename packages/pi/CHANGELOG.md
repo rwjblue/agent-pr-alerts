@@ -7,6 +7,11 @@ tarball is published there. Some bundle versions never appear on npm.
 
 ### Added
 
+- Choose a narrower watch from Pi with `--events` in the watch command or
+  `events` in `agent_pr_watch`. With an updated CLI, the watch list shows
+  exactly which groups each watch delivers.
+  ([#29](https://github.com/rwjblue/agent-pr-alerts/pull/29))
+
 - See merge conflict alerts by name in a saved Pi chat's inbox. Update the
   CLI as well to detect conflicts.
   ([#22](https://github.com/rwjblue/agent-pr-alerts/pull/22))
