@@ -224,7 +224,7 @@ test("Pi auto-watches PR creations by default, with chat and profile opt-outs", 
   await eventually(() => list("profile-off"), rows => rows.length === 1 && rows[0].target.number === 1);
 });
 
-test("Pi forwards explicit event filters without falling back to a broad watch", { timeout: 35_000 }, async t => {
+test("Pi forwards explicit event filters and updates without falling back to a broad watch", { timeout: 35_000 }, async t => {
   const f = await fixture(t);
   if (entry && !/possible values: all,/.test(await f.cli("watch", "add", "--help"))) {
     t.skip("Published CLI predates target-aware filters");
@@ -239,23 +239,29 @@ test("Pi forwards explicit event filters without falling back to a broad watch",
   chat.emit("session_start");
   t.after(() => { chat.emit("session_shutdown"); });
 
-  const list = () => f.json<Array<{ groups: string[] }>>("watch", "list", "--consumer", "pi:filters");
+  const list = () => f.json<Array<{ id: number; groups: string[] }>>("watch", "list", "--consumer", "pi:filters");
   await assert.rejects(chat.tool("agent_pr_watch", { target: issueUrl, events: ["ci"] }), /allowed groups: comments, state/);
   await chat.command(`watch ${prUrl} --events all,ci`);
   assert.match(chat.notices.at(-1) ?? "", /use --events all by itself/);
   assert.deepEqual(await list(), []);
 
   const reply = await chat.tool("agent_pr_watch", { target: issueUrl, events: ["comments"] });
-  assert.deepEqual(JSON.parse(reply.content[0].text).groups, ["comments"]);
+  const issue = JSON.parse(reply.content[0].text);
+  assert.deepEqual(issue.groups, ["comments"]);
+  const reset = await chat.tool("agent_pr_watch", { target: issueUrl, events: ["all"] });
+  assert.equal(JSON.parse(reset.content[0].text).id, issue.id);
+  assert.deepEqual(JSON.parse(reset.content[0].text).groups, ["comments", "state"]);
   await chat.command(`watch ${prUrl} --events ci`);
+  const [pr] = await list();
   assert.match(chat.notices.at(-1) ?? "", /events: ci$/);
-  await chat.command(`watch ${prUrl} --events all`);
-  assert.match(chat.notices.at(-1) ?? "", /already uses events: ci/);
   await chat.command(`watch ${prUrl}`);
   assert.match(chat.notices.at(-1) ?? "", /events: ci$/);
-  assert.deepEqual((await list()).map(row => row.groups), [["ci"], ["comments"]]);
+  await chat.command(`watch ${prUrl} --events all`);
+  const groups = ["comments", "reviews", "ci", "state", "conflicts"];
+  assert.match(chat.notices.at(-1) ?? "", /events: comments, reviews, ci, state, conflicts$/);
+  assert.deepEqual(await list().then(rows => rows.map(row => [row.id, row.groups])), [[pr.id, groups], [issue.id, ["comments", "state"]]]);
   await chat.command("list");
-  assert(chat.pickers.at(-1)?.items.some(item => item.endsWith("events: ci")));
+  assert(chat.pickers.at(-1)?.items.some(item => item.endsWith(`events: ${groups.join(", ")}`)));
 });
 
 test("Pi scopes to the saved chat; opts in to issue creation, resumes backlog, and does not inherit a fork", { timeout: 35_000 }, async t => {

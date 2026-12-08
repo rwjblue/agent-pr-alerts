@@ -19,13 +19,13 @@ function follower(env: NodeJS.ProcessEnv, consumer: string) {
 
 const timed = { timeout: 35_000 };
 
-test("watch event defaults and filters follow the resolved target and don't replace an active filter", timed, async t => {
+test("explicit event filters update an active watch without restarting it or replaying deliveries", timed, async t => {
   const f = await fixture(t);
   const pr = "https://github.com/acme/demo/pull/1";
   const issue = "https://github.com/acme/demo/issues/2";
   const prGroups = ["comments", "reviews", "ci", "state", "conflicts"];
   const issueGroups = ["comments", "state"];
-  type Watch = { id: number; groups: string[]; expires_at: number; end_reason: string | null; target: { kind: string } };
+  type Watch = { id: number; groups: string[]; registered_at: number; expires_at: number; until: string; end_reason: string | null; target: { kind: string } };
   const add = (target: string, consumer: string, ...args: string[]) => f.json<Watch>("watch", "add", target, "--consumer", consumer, ...args);
   const list = (consumer: string, ...args: string[]) => f.json<Watch[]>("watch", "list", "--consumer", consumer, ...args);
 
@@ -42,24 +42,27 @@ test("watch event defaults and filters follow the resolved target and don't repl
   assert.equal(broad.target.kind, "pull");
   assert.deepEqual(broad.groups, prGroups);
   const alias = await add("https://github.com/acme/demo/issues/1", "broad", "--events", "all");
-  assert.equal(alias.id, broad.id, "resolve the target before comparing groups");
+  assert.equal(alias.id, broad.id, "the alias resolves to the same watch");
   assert.deepEqual(alias.groups, prGroups);
-  assert.equal((await add(pr, "broad", "--events", [...prGroups].reverse().join(","))).id, broad.id);
-  await assert.rejects(add(pr, "broad", "--events", "ci"), /already uses events: comments, reviews, ci, state, conflicts; remove it and re-add/);
   assert.match(await f.cli("watch", "list", "--consumer", "broad"), /events: comments, reviews, ci, state, conflicts/);
 
   const numberedIssue = await add("acme/demo#2", "issue");
   assert.equal(numberedIssue.target.kind, "issue");
   assert.deepEqual(numberedIssue.groups, issueGroups);
   assert.deepEqual((await add(issue, "issue", "--events", "all")).groups, issueGroups);
+  await assert.rejects(add(issue, "issue", "--events", "ci"), /allowed groups: comments, state/);
   assert.deepEqual((await list("issue"))[0].groups, issueGroups);
 
-  const ci = await add(pr, "ci", "--events", "ci", "--ttl", "30m");
+  const original = await add(pr, "ci", "--ttl", "30m");
+  const ci = await add(pr, "ci", "--events", "ci", "--ttl", "10m", "--until", "expiry");
+  assert.deepEqual(ci.groups, ["ci"]);
+  assert.equal(ci.id, original.id);
+  assert.equal(ci.registered_at, original.registered_at);
+  assert.equal(ci.expires_at, original.expires_at);
+  assert.equal(ci.until, "terminal");
   const retry = await add(pr, "ci");
   assert.equal(retry.id, ci.id);
-  assert.equal(retry.expires_at, ci.expires_at);
   assert.deepEqual(retry.groups, ["ci"]);
-  await assert.rejects(add(pr, "ci", "--events", "all"), /already uses events: ci; remove it and re-add/);
   assert.deepEqual((await list("ci"))[0].groups, ["ci"]);
 
   const coverage = async () => (await f.status()).coverage.find(row => row.target === pr)!;
@@ -71,15 +74,23 @@ test("watch event defaults and filters follow the resolved target and don't repl
   await f.time(next);
   const events = await eventually(() => f.inbox("broad"), rows => rows.length === 2);
   assert.deepEqual(events.map(row => row.kind).sort(), ["check_failed", "comment_created"]);
-  assert.deepEqual((await f.inbox("ci")).map(row => row.kind), ["check_failed"]);
+  const inbox = await f.inbox("ci");
+  assert.deepEqual(inbox.map(row => row.kind), ["check_failed"]);
 
+  const restored = await add(pr, "ci", "--events", "all");
+  assert.equal(restored.id, ci.id);
+  assert.equal(restored.expires_at, ci.expires_at);
+  assert.deepEqual(restored.groups, prGroups);
+  assert.deepEqual(await f.inbox("ci"), inbox, "updating a watch doesn't alter its inbox");
   const closeAt = (await coverage()).next_poll_at;
   Object.assign(target, { state: "CLOSED", closedAt: iso(closeAt - 1) });
   await f.time(closeAt);
   await eventually(f.status, status => status.active_watches === 1);
   assert.equal((await list("ci", "--history"))[0].end_reason, "closed");
   assert((await f.inbox("broad")).some(row => row.kind === "closed"));
-  assert.deepEqual((await f.inbox("ci")).map(row => row.kind), ["check_failed"]);
+  const after = await f.inbox("ci");
+  assert.deepEqual(after.map(row => row.kind).sort(), ["check_failed", "closed"], "restoring defaults doesn't replay the previously filtered comment");
+  assert.deepEqual(after.find(row => row.kind === "check_failed"), inbox[0]);
 });
 
 test("concurrent first adds share polling, and durable replay outlives active watches", timed, async t => {

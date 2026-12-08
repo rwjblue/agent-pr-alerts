@@ -257,15 +257,13 @@ impl Store {
                 saved_script.as_deref() == script,
                 "this consumer already has a watch with a different recipient"
             );
-            if all_groups || !groups.is_empty() {
-                let saved = target.kind.effective_groups(&saved_groups);
-                let requested = target.kind.effective_groups(groups);
-                ensure!(
-                    saved.iter().all(|group| requested.contains(group))
-                        && requested.iter().all(|group| saved.contains(group)),
-                    "watch #{id} already uses events: {}; remove it and re-add it to change the filter, or choose a separate recipient",
-                    group_names(saved),
-                );
+            // An omitted filter leaves this watch alone; explicit `all` stores
+            // the empty default marker. Keep its lifetime and deliveries intact.
+            if (all_groups || !groups.is_empty()) && groups != saved_groups {
+                tx.execute(
+                    "UPDATE watches SET groups=?2 WHERE id=?1",
+                    params![id, serde_json::to_string(groups)?],
+                )?;
             }
             id
         } else {
