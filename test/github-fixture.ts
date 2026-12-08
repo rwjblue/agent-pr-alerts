@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -21,15 +21,21 @@ type Target = {
 };
 type Commit = { sha: string; checks: Node[] | null };
 
-export async function eventually<T>(check: () => Promise<T> | T, ok: (data: T) => boolean, timeout = 9_000) {
-  const end = Date.now() + timeout;
-  let value: T;
-  do {
-    value = await check();
-    if (ok(value)) return value;
+type Wait = { timeout?: number; condition: string };
+
+export async function eventually<T>(check: (remaining: number) => Promise<T> | T, ok: (data: T) => boolean, wait: number | Wait = 9_000) {
+  const { timeout = 9_000, condition } = typeof wait === "number" ? { timeout: wait, condition: "fixture" } : wait;
+  const end = performance.now() + timeout;
+  let last: T | undefined;
+  while (end > performance.now()) {
+    last = await check(Math.max(1, Math.floor(end - performance.now())));
+    if (ok(last)) return last;
+    // Don't start another probe in the last sliver of the budget.
+    const remaining = end - performance.now();
+    if (remaining <= 40) break;
     await delay(40);
-  } while (Date.now() < end);
-  throw new Error(`Timed out waiting for fixture; last value: ${JSON.stringify(value).slice(0, 1600)}`);
+  }
+  throw new Error(`Timed out waiting for ${condition}; last value: ${String(JSON.stringify(last)).slice(0, 1600)}`);
 }
 
 function connection<T>(nodes: T[], start: number, length: number) {
@@ -60,6 +66,11 @@ export function check(n: number, verdict: string, at: number) {
 export function legacy(n: number, state: string, at: number) {
   return { __typename: "StatusContext", id: `status-${n}`, context: `legacy-${n}`, state, createdAt: iso(at) };
 }
+
+type Build = { release: string; generation: number; schema: number; rpc: number[] };
+export type Hello = Build & { instance: string; phase: string; pause_epoch: number };
+export type ServiceStatus = { running: boolean; installed: Build; serving: Hello | null; pid?: number };
+type ReadyOptions = { generation?: number; instance?: string; previousInstance?: string; child?: ChildProcess; env?: NodeJS.ProcessEnv; timeout?: number };
 
 interface Status {
   pid?: number;
@@ -92,8 +103,9 @@ export async function fixture(t: TestContext) {
   let actor = "fixture-viewer";
   let unavailable = false;
   let throttle = false;
-  let pid: number | undefined;
   let restNotModified = 0;
+  const beforeStop: Array<() => void | Promise<void>> = [];
+  const children: Array<() => Promise<void>> = [];
   const server = createServer((request, response) => {
     void handle(request, response).catch(err => {
       t.diagnostic(String(err));
@@ -107,33 +119,122 @@ export async function fixture(t: TestContext) {
     AGENT_PR_ALERTS_TEST_CLOCK: clock, AGENT_PR_ALERTS_BIN: cliPath, NO_PROXY: "127.0.0.1" };
   await writeFile(clock, String(at));
 
-  const cli = async (...args: string[]) => (await exec(cliPath, args, { env, timeout: 25_000 })).stdout;
+  const run = async (args: string[], budget = 25_000, overrides: NodeJS.ProcessEnv = env) => (await exec(cliPath, args, { env: overrides, timeout: budget })).stdout;
+  const cli = (...args: string[]) => run(args);
   const json = async <T>(...args: string[]) => JSON.parse(await cli(...args, "--json")) as T;
-  const status = async () => {
-    const result = await json<Status>("doctor");
-    if (result.pid) pid = result.pid;
-    return result;
+  const status = async (budget = 1_500) => JSON.parse(await run(["doctor", "--json"], Math.min(1_500, budget))) as Status;
+  const serviceStatus = async (budget = 1_500, overrides: NodeJS.ProcessEnv = env) => {
+    const row = JSON.parse(await run(["service", "status", "--json"], Math.min(1_500, budget), overrides)) as ServiceStatus;
+    assert(typeof row.running === "boolean" && Number.isSafeInteger(row.installed?.generation) && Array.isArray(row.installed.rpc), "Invalid installed service status");
+    assert(row.serving === null || (Number.isSafeInteger(row.serving?.generation) && typeof row.serving.instance === "string" &&
+      typeof row.serving.phase === "string" && Array.isArray(row.serving.rpc)), "Invalid serving service status");
+    return row;
   };
-  const waitForStop = (explicit = false, timeout = 9_000) => eventually(async () => {
+  const startupLog = async () => (await readFile(join(dir, "startup.log"), "utf8").catch(error => {
+    if (error.code === "ENOENT") return "";
+    return String(error);
+  })).slice(-4096);
+
+  async function waitForDaemonReady({ generation, instance, previousInstance, child, env: overrides = env, timeout }: ReadyOptions = {}) {
+    const expected = [generation ?? "installed generation", instance, previousInstance && `replacing ${previousInstance}`, child && `pid ${child.pid}`].filter(Boolean);
+    const condition = `daemon ready (${expected.join(", ")})`;
+    const checkChild = () => {
+      if (child && (child.pid === undefined || child.exitCode !== null || child.signalCode !== null)) {
+        throw new Error(`Foreground daemon exited before readiness (code ${child.exitCode}, signal ${child.signalCode})`);
+      }
+    };
+    let last: ServiceStatus | undefined;
     try {
-      const row = await status();
-      return !row.running && (!explicit || row.explicitly_stopped === true);
+      const row = await eventually(async remaining => {
+        checkChild();
+        last = await serviceStatus(remaining, overrides);
+        checkChild();
+        return last;
+      }, ({ running, installed, serving, pid }) => running && serving?.phase === "ready" &&
+        serving.generation === (generation ?? installed.generation) && (!instance || serving.instance === instance) &&
+        serving.instance !== previousInstance &&
+        installed.rpc.some(version => serving.rpc.includes(version)) && (!child || pid === child.pid), { condition, timeout });
+      assert(row.serving);
+      return { ...row, serving: row.serving };
     } catch (error) {
-      // doctor may connect just before the stopping daemon drops its socket.
-      if (!String(error).includes("service disconnected before returning a result")) throw error;
-      return false;
+      throw new Error(`Waiting for ${condition}: ${error}\nLast status: ${JSON.stringify(last)}\nStartup log: ${await startupLog()}`, { cause: error });
     }
-  }, stopped => stopped, timeout);
+  }
+
+  async function waitForPoll(target: string, clockTime = at) {
+    const matches = (row: Status) => row.coverage?.find(coverage => coverage.target === target && coverage.last_ok_at === clockTime);
+    const row = await eventually(status, row => matches(row) !== undefined, { condition: `poll of ${target} at ${clockTime}` });
+    return matches(row)!;
+  }
+
+  const stoppingStatus = async (remaining: number) => {
+    try { return await status(remaining); }
+    catch (error) {
+      // Older fixture binaries can disconnect during the status RPC.
+      if (!String(error).includes("service disconnected before returning a result")) throw error;
+    }
+  };
+  const waitForStop = (explicit = false, timeout = 9_000) => eventually(stoppingStatus,
+    row => !!row && !row.running && (!explicit || row.explicitly_stopped === true), { condition: explicit ? "explicit daemon stop" : "daemon offline", timeout });
+
+  async function startupGate() {
+    const gate = join(dir, "startup-gate");
+    await mkdir(gate);
+    const release = () => writeFile(join(gate, "release"), "");
+    beforeStop.push(release);
+    return {
+      env: { AGENT_PR_ALERTS_TEST_STARTUP_GATE: gate }, release,
+      entered: () => eventually(() => readFile(join(gate, "entered"), "utf8").catch(error => {
+        if (error.code === "ENOENT") return "";
+        throw error;
+      }), Boolean, { condition: "replacement startup gate", timeout: 5_000 }),
+    };
+  }
+
+  function trackChild<T extends ChildProcess>(child: T) {
+    let closed = false;
+    child.on("error", error => t.diagnostic(String(error)));
+    child.once("close", () => { closed = true; });
+    children.push(async () => {
+      if (closed) return;
+      child.kill();
+      try {
+        await eventually(() => closed, Boolean, { condition: `child ${child.pid} to close`, timeout: 1_500 });
+      } catch {
+        child.kill("SIGKILL");
+        await eventually(() => closed, Boolean, { condition: `child ${child.pid} to be reaped`, timeout: 1_500 });
+      }
+    });
+    return child;
+  }
+
   t.after(async () => {
     try {
-      await cli("service", "stop");
-      await waitForStop(false, 6_000);
-    } catch {
-      if (pid) try { process.kill(pid, "SIGKILL"); } catch { /* already exited */ }
+      for (const release of beforeStop) await release();
+      const reaped = await Promise.allSettled(children.map(stop => stop()));
+      // `service stop` checks the launch gate when offline. A bare status probe
+      // can see a gap while a detached replacement still owns that gate.
+      let stopAcknowledged = false;
+      await eventually(async remaining => {
+        const row = await stoppingStatus(remaining);
+        if (!row || (row.running && stopAcknowledged)) return false;
+        try {
+          const reply = JSON.parse(await run(["service", "stop", "--json"], Math.min(1_500, remaining)));
+          assert(typeof reply.stopped === "boolean", "Invalid service stop response");
+          stopAcknowledged = reply.stopped;
+          return !row.running && !reply.stopped;
+        } catch (error) {
+          if (!String(error).includes("service is still updating or starting; request was not sent")) throw error;
+          return false;
+        }
+      }, Boolean, { condition: "daemon and its launcher to stop", timeout: 12_000 });
+      for (const result of reaped) if (result.status === "rejected") throw result.reason;
+      await rm(dir, { recursive: true, force: true });
+    } catch (error) {
+      throw new Error(`Fixture cleanup did not confirm shutdown; preserved ${dir}\nStartup log: ${await startupLog()}`, { cause: error });
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
-      await rm(dir, { recursive: true, force: true });
     }
   });
 
@@ -278,7 +379,9 @@ export async function fixture(t: TestContext) {
   }
 
   return {
-    dir, env, cli, json, status, waitForStop, target, commit, hidden, badTimeline, badMergeability, badCheckPage, badCommitPage, badReview, requestLog,
+    dir, env, cli, json, status, serviceStatus, waitForDaemonReady, waitForPoll, waitForStop, startupGate, trackChild,
+    beforeStop: (cleanup: () => void | Promise<void>) => beforeStop.push(cleanup),
+    target, commit, hidden, badTimeline, badMergeability, badCheckPage, badCommitPage, badReview, requestLog,
     get now() { return at; }, get notModified() { return restNotModified; },
     setUnavailable(value: boolean) { unavailable = value; }, setActor(value: string) { actor = value; },
     throttleNext() { throttle = true; },

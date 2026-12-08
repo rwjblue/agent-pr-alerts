@@ -80,13 +80,13 @@ test("inbox snapshots bound freshness to one consumer without replaying or ackno
   assert.equal(existsSync(join(f.dir, "watch.sqlite3")), false);
   assert.equal((await f.status()).running, false);
   await f.add(1, consumer);
-  const ready = await eventually(f.status, s => s.coverage[0]?.last_ok_at === epoch);
+  const polled = await f.waitForPoll("https://github.com/acme/demo/pull/1");
   f.target(1).checks = [check(1, "FAILURE", epoch + 1)];
   f.target(1).timeline = [comment(1, epoch + 1), {
     __typename: "PullRequestReview", id: "request-changes", state: "CHANGES_REQUESTED", submittedAt: iso(epoch + 2),
     url: "https://github.com/acme/demo/pull/1#pullrequestreview-1", author: { login: "reviewer" },
   }];
-  await f.time(ready.coverage[0].next_poll_at);
+  await f.time(polled.next_poll_at);
   const live = await eventually(() => snapshot(base.cursor), data => data.unread === 3);
   assert.equal(live.new_unread, 3);
   assert.deepEqual(await snapshot(), { ...live, new_unread: 0 });
