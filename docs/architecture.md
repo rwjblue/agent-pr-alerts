@@ -66,6 +66,7 @@ The bootstrap `hello` is separate from application RPC. A normal call sends `hel
 | --- | --- | --- |
 | `watch add` for PR/issue | `add {target, consumer, ttl, until, groups}` (resume) | Daemon checks GitHub actor and resolves the selector, then commits the consumer's watch and signals the scheduler. Returns the committed watch ID. An already-active identical target/consumer keeps its original TTL. |
 | `watch add` for SHA or `--merge-commit` | `add_commit {target, consumer, ttl, merge_commit}` (resume) | Daemon resolves the exact commit or the recorded landing commit, commits a CI-only watch, and returns its ID. Never reinterpret this as `add` on an older daemon. |
+| `watch add --script PATH` | `add_script {target, script, ttl, until, groups, merge_commit}` (resume) | Stores the path on the watch and scopes deliveries by an internal key derived from that exact absolute path. Older daemons must not accept it as an ordinary watch. |
 | `watch list [--history]` | `list {consumer, history}` (existing) | Daemon queries saved watches and status for this consumer; renders active watches or includes history. No GitHub request. |
 | `watch remove` | `remove {target, consumer}` (existing) | Daemon resolves the saved alias or ID locally and commits the removal. Future polling for that watch stops; inbox deliveries remain. `removed:false` is an authoritative no-match, not a timeout fallback. |
 
@@ -92,6 +93,13 @@ The bootstrap `hello` is separate from application RPC. A normal call sends `hel
 | Pi slash commands/tools and opt-in auto-watch | CLI commands above with `--consumer pi:<saved-session-id>` | Watch/unwatch/list/ack go to their CLI equivalents. Inbox UI reads `inbox`, then `show`, then `ack` only on confirmation. Pi auto on/off/status is session-local; wake refresh uses `snapshot`. No second daemon control implementation in Pi. |
 
 The independent poller reads due jobs from SQLite, fetches GitHub state, then commits deduplicated facts, per-consumer deliveries, and checkpoints together. It signals followers only after commit. Registration doesn't wait for a completed poll, and inbox reads don't initiate one themselves.
+
+For script watches, only freshly committed delivery IDs go to a bounded
+in-memory dispatcher. It checks the inbox for a manual ACK or watch removal,
+prepares stdin off the reactor, checks admission again, and ACKs after a
+successful spawn. It doesn't replay the inbox, wait for a child's exit
+before ACK, or make extra GitHub requests. Launching and reaping children
+aren't part of shutdown or upgrade readiness.
 
 Under `service.lock`, validate the existing schema before changing it. Refuse pre-baseline schema 1 and unsupported schemas even if there is no running daemon; do not migrate or reset them. A supported schema change requires a verified SQLite-aware backup before the transactional migration. Failure leaves the store and any verified backup in place for diagnosis; it does not silently restore or reset the profile.
 

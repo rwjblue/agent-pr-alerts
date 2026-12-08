@@ -1,10 +1,11 @@
 use agent_pr_alerts::{
     model::{self, DEFAULT_CONSUMER, Delivery, Group, Resource, Selection, Selector, Until, Watch},
     protocol::{self, Frame, Request},
+    script,
     service::{self, Paths, Start},
 };
 use anyhow::{Result, bail, ensure};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::{
     io::{self, Write},
@@ -69,13 +70,38 @@ enum AlertsAction {
     },
 }
 
+#[derive(Args)]
+#[group(multiple = false)]
+struct Recipient {
+    /// Use a named inbox instead of running a script.
+    #[arg(long)]
+    consumer: Option<String>,
+    /// Select a script recipient by absolute executable path, instead of --consumer.
+    #[arg(long, value_name = "ABSOLUTE_PATH")]
+    script: Option<String>,
+}
+
+impl Recipient {
+    fn key(&self) -> Result<String> {
+        if let Some(path) = &self.script {
+            return script::consumer(path);
+        }
+        let to = self.consumer.as_deref().unwrap_or(DEFAULT_CONSUMER);
+        model::named_consumer(to)?;
+        Ok(to.into())
+    }
+}
+
 #[derive(Subcommand)]
 enum WatchCommand {
     /// Watch a GitHub PR, issue, or commit URL, owner/repo#number, or owner/repo@SHA.
+    ///
+    /// With --script, fresh alerts launch the executable with one JSON record on stdin.
+    /// A successful launch is delivery; the service does not wait for the script to exit.
     Add {
         target: String,
-        #[arg(long,default_value=DEFAULT_CONSUMER)]
-        consumer: String,
+        #[command(flatten)]
+        recipient: Recipient,
         /// Duration (1s–7d); repeated adds don't renew the watch.
         #[arg(long,default_value="7d",value_parser=model::ttl)]
         ttl: i64,
@@ -93,18 +119,20 @@ enum WatchCommand {
     },
     /// List active watches (or include stopped ones with --history).
     List {
-        #[arg(long,default_value=DEFAULT_CONSUMER)]
-        consumer: String,
+        #[command(flatten)]
+        recipient: Recipient,
         #[arg(long)]
         history: bool,
         #[arg(long)]
         json: bool,
     },
-    /// Stop a watch by target or watch ID, scoped to its consumer.
+    /// Stop a watch by target or watch ID, scoped to its recipient.
+    ///
+    /// Removing a script watch prevents new launches but doesn't stop a running script.
     Remove {
         target_or_id: String,
-        #[arg(long,default_value=DEFAULT_CONSUMER)]
-        consumer: String,
+        #[command(flatten)]
+        recipient: Recipient,
         #[arg(long)]
         json: bool,
     },
@@ -114,8 +142,8 @@ enum WatchCommand {
 enum EventCommand {
     /// List pending deliveries without acknowledging them.
     Inbox {
-        #[arg(long,default_value=DEFAULT_CONSUMER)]
-        consumer: String,
+        #[command(flatten)]
+        recipient: Recipient,
         #[arg(long,default_value_t=30,value_parser=clap::value_parser!(u32).range(1..=100))]
         limit: u32,
         #[arg(long)]
@@ -125,27 +153,28 @@ enum EventCommand {
     },
     /// Show pending delivery and active watch counts as JSON.
     Count {
-        #[arg(long,default_value=DEFAULT_CONSUMER)]
-        consumer: String,
+        #[command(flatten)]
+        recipient: Recipient,
     },
     /// Read local inbox counts and freshness as JSON without starting the service.
+    #[command(group(clap::ArgGroup::new("snapshot_recipient").required(true).args(["consumer", "script"])))]
     Snapshot {
-        #[arg(long)]
-        consumer: String,
+        #[command(flatten)]
+        recipient: Recipient,
         /// Cursor from the previous snapshot; omit to establish a baseline without replay.
         #[arg(long, value_parser = clap::value_parser!(i64).range(0..))]
         after: Option<i64>,
     },
     /// Stream pending then live deliveries as JSON Lines. Exits when there's no active watch.
     Follow {
-        #[arg(long,default_value=DEFAULT_CONSUMER)]
-        consumer: String,
+        #[command(flatten)]
+        recipient: Recipient,
     },
     /// Show a delivery and, for a comment/review, fetch its current body.
     Show {
         id: i64,
-        #[arg(long,default_value=DEFAULT_CONSUMER)]
-        consumer: String,
+        #[command(flatten)]
+        recipient: Recipient,
         /// Return local event metadata only.
         #[arg(long)]
         metadata_only: bool,
@@ -156,8 +185,8 @@ enum EventCommand {
     Ack {
         #[arg(required = true)]
         ids: Vec<i64>,
-        #[arg(long,default_value=DEFAULT_CONSUMER)]
-        consumer: String,
+        #[command(flatten)]
+        recipient: Recipient,
         #[arg(long)]
         json: bool,
     },
@@ -251,6 +280,9 @@ fn watch_line(w: &Watch) -> String {
     if !w.failing_checks.is_empty() {
         s.push_str(&format!("; {} failing check(s)", w.failing_checks.len()));
     }
+    if let Some(script) = &w.script {
+        s.push_str(&format!("; script {}", safe(script)));
+    }
     if let Some(error) = &w.last_error {
         s.push_str(&format!("; delayed: {}", safe(error)));
     }
@@ -301,7 +333,7 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
         AlertsAction::Watch { command } => match command {
             WatchCommand::Add {
                 target,
-                consumer,
+                recipient,
                 ttl,
                 until,
                 merge_commit,
@@ -309,7 +341,7 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                 json,
             } => {
                 let selector = target.parse::<Selector>()?;
-                model::consumer(&consumer)?;
+                let consumer = recipient.key()?;
                 if merge_commit {
                     ensure!(
                         matches!(
@@ -322,8 +354,8 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                         "--merge-commit requires a pull request"
                     );
                 }
-                let request = if merge_commit || matches!(selector.selection, Selection::Commit(_))
-                {
+                let commit = merge_commit || matches!(selector.selection, Selection::Commit(_));
+                if commit {
                     ensure!(
                         until.is_none_or(|rule| rule == Until::Expiry),
                         "commit watches only support --until expiry"
@@ -336,6 +368,18 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                         !consumer.starts_with("pi:") || matches!(events.as_slice(), [Group::Ci]),
                         "This Pi extension cannot display commit alerts. Update the Pi package first (manual registration for a compatible Pi inbox requires --events ci)."
                     );
+                }
+                let request = if let Some(script) = recipient.script {
+                    script::check_executable(&script)?;
+                    Request::AddScript {
+                        target,
+                        script,
+                        ttl,
+                        until,
+                        groups: events,
+                        merge_commit,
+                    }
+                } else if commit {
                     Request::AddCommit {
                         target,
                         consumer,
@@ -361,11 +405,11 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                 }
             }
             WatchCommand::List {
-                consumer,
+                recipient,
                 history,
                 json,
             } => {
-                model::consumer(&consumer)?;
+                let consumer = recipient.key()?;
                 let value =
                     service::request(&p, Start::Existing, Request::List { consumer, history })
                         .await?;
@@ -387,10 +431,10 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
             }
             WatchCommand::Remove {
                 target_or_id,
-                consumer,
+                recipient,
                 json,
             } => {
-                model::consumer(&consumer)?;
+                let consumer = recipient.key()?;
                 let value = service::request(
                     &p,
                     Start::Existing,
@@ -417,12 +461,12 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
         },
         AlertsAction::Events { command } => match command {
             EventCommand::Inbox {
-                consumer,
+                recipient,
                 limit,
                 history,
                 json,
             } => {
-                model::consumer(&consumer)?;
+                let consumer = recipient.key()?;
                 let value = service::request(
                     &p,
                     Start::Existing,
@@ -449,8 +493,8 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                     }
                 }
             }
-            EventCommand::Count { consumer } => {
-                model::consumer(&consumer)?;
+            EventCommand::Count { recipient } => {
+                let consumer = recipient.key()?;
                 let v = match service::request(&p, Start::Existing, Request::Count { consumer })
                     .await?
                 {
@@ -462,11 +506,11 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                 };
                 output(&v)?;
             }
-            EventCommand::Snapshot { consumer, after } => {
-                output(&service::inbox_snapshot(&p, &consumer, after).await?)?;
+            EventCommand::Snapshot { recipient, after } => {
+                output(&service::inbox_snapshot(&p, &recipient.key()?, after).await?)?;
             }
-            EventCommand::Follow { consumer } => {
-                model::consumer(&consumer)?;
+            EventCommand::Follow { recipient } => {
+                let consumer = recipient.key()?;
                 let mut reconnect = false;
                 'connect: while let Some(mut reader) =
                     service::follow(&p, &consumer, reconnect).await?
@@ -491,11 +535,12 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                 }
             }
             EventCommand::Show {
-                consumer,
+                recipient,
                 id,
                 metadata_only,
                 json,
             } => {
+                let consumer = recipient.key()?;
                 let v = required(
                     &p,
                     Start::Existing,
@@ -525,10 +570,11 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                 }
             }
             EventCommand::Ack {
-                consumer,
+                recipient,
                 ids,
                 json,
             } => {
+                let consumer = recipient.key()?;
                 let v = required(&p, Start::Existing, Request::Ack { consumer, ids }).await?;
                 if json {
                     output(&v)?

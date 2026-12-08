@@ -71,8 +71,8 @@ To run the same check on a supported machine:
 ```sh
 archives="$(mktemp -d)"
 mise run release:stage-upgrade-fixtures "$archives"
-mise run release:accept-upgrade "$archives/a.tar.gz" "$archives/b.tar.gz" 2 2
-mise run release:accept-upgrade "$archives/b.tar.gz" "$archives/c.tar.gz" 2 3
+mise run release:accept-upgrade "$archives/a.tar.gz" "$archives/b.tar.gz" same-schema
+mise run release:accept-upgrade "$archives/b.tar.gz" "$archives/c.tar.gz" next-schema
 ```
 
 The acceptance task also takes two already-staged, trusted managed release

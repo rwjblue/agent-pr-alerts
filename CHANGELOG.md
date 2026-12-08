@@ -7,6 +7,11 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Use `watch add --script /absolute/path/to/callback` to run a local script
+  when an alert arrives, even after closing the terminal. Alerts that can't
+  be handed off stay unread in the script's inbox.
+  ([#27](https://github.com/rwjblue/agent-pr-alerts/pull/27))
+
 - Get one alert when GitHub confirms a merge conflict on a watched PR. Default
   PR watches include it; use `--events conflicts` to receive only conflicts.
   ([#22](https://github.com/rwjblue/agent-pr-alerts/pull/22))

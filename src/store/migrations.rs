@@ -29,6 +29,7 @@ impl Step {
 const STEPS: &[Step] = &[
     Step::sql(""),
     Step::sql(include_str!("../../migrations/0002_managed_baseline.sql")),
+    Step::sql(include_str!("../../migrations/0003_script_watches.sql")),
 ];
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -106,7 +107,7 @@ fn inspect_through(db: &Connection, generation: i64, schema: i64) -> Result<Opti
         stored.generation <= generation,
         "this profile requires a newer Agent PR Alerts executable"
     );
-    check_schema(db)?;
+    check_schema(db, v)?;
     Ok(Some(stored))
 }
 
@@ -120,7 +121,11 @@ fn checked_control(db: &Connection) -> Result<Control> {
     Ok(state)
 }
 
-fn check_schema(db: &Connection) -> Result<()> {
+fn check_schema(db: &Connection, schema: i64) -> Result<()> {
+    if schema >= crate::script::SCHEMA {
+        db.prepare("SELECT script FROM watches WHERE 0")
+            .context("watch database is missing the script column")?;
+    }
     // Preparing the query checks the required tables and columns without
     // scanning inbox/watch data. Full FK checks are for migrations/backups.
     db.prepare(
@@ -208,7 +213,7 @@ fn migrations(generation: i64, source: i64, definitions: &[Step]) -> Migrations<
                                 checked_control(tx)?.generation == generation,
                                 "migration did not install the expected generation"
                             );
-                            check_schema(tx)?;
+                            check_schema(tx, latest)?;
                             foreign_keys(tx)
                         };
                         validate().map_err(|err| HookError::Hook(format!("{err:#}")))?;
@@ -348,7 +353,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("watch.sqlite3");
         let db = open(&path, 12).unwrap();
-        assert_eq!(version(&db).unwrap(), 2);
+        assert_eq!(version(&db).unwrap(), SCHEMA);
         let state = set_pause(&db, true).unwrap();
         assert_eq!(
             (state.generation, state.paused, state.pause_epoch),
@@ -378,13 +383,19 @@ mod tests {
                 Err(HookError::Hook("fixture data transform failed".into()))
             }),
         });
-        assert!(migrations(20, 2, &definitions).to_latest(&mut db).is_err());
-        assert_eq!(version(&db).unwrap(), 2);
+        assert!(
+            migrations(20, SCHEMA, &definitions)
+                .to_latest(&mut db)
+                .is_err()
+        );
+        assert_eq!(version(&db).unwrap(), SCHEMA);
         assert_eq!(control(&db).unwrap().generation, 10);
         assert!(db.prepare("SELECT note FROM watches").is_err());
-        definitions[3].data = None;
-        migrations(20, 2, &definitions).to_latest(&mut db).unwrap();
-        assert_eq!(version(&db).unwrap(), 4);
+        definitions.last_mut().unwrap().data = None;
+        migrations(20, SCHEMA, &definitions)
+            .to_latest(&mut db)
+            .unwrap();
+        assert_eq!(version(&db).unwrap(), SCHEMA + 2);
         assert_eq!(control(&db).unwrap().generation, 20);
     }
 
@@ -393,24 +404,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dir_path = dir.path().canonicalize().unwrap();
         let path = dir_path.join("watch.sqlite3");
-        let db = open(&path, 10).unwrap();
+        let db = open_with(&path, 10, &STEPS[..2]).unwrap();
         set_pause(&db, true).unwrap();
         db.execute_batch(
             "
             INSERT INTO targets VALUES ('target', '{}', 1, '{}');
             INSERT INTO watches(id,target_id,consumer,registered,expires,until_rule,groups)
-                VALUES (4,'target','session',8,98,'expiry','[]');
+                VALUES (4,'target','script:team',8,98,'expiry','[]');
             INSERT INTO events(id,target_id,key,observed,fact)
                 VALUES (7,'target','first',10,'{}'), (8,'target','second',11,'{}');
             INSERT INTO deliveries(id,watch_id,event_id,consumer,acked)
-                VALUES (9,4,7,'session',11), (10,4,8,'session',NULL);
+                VALUES (9,4,7,'script:team',11), (10,4,8,'script:team',NULL);
             UPDATE sqlite_sequence SET seq=15 WHERE name='deliveries';
         ",
         )
         .unwrap();
         drop(db);
         let mut definitions = STEPS.to_vec();
-        definitions.push(Step::sql("ALTER TABLE watches ADD COLUMN note TEXT;"));
         let backup_dir = dir_path.join("backups");
         fs::write(&backup_dir, "not a directory").unwrap();
         assert!(open_with(&path, 11, &definitions).is_err());
@@ -419,19 +429,25 @@ mod tests {
 
         // SQL succeeds, but a failing final invariant must roll back both
         // the generation update and all pending DDL before user_version.
-        definitions[2].sql = "ALTER TABLE watches ADD COLUMN note TEXT; DROP INDEX active_watch;";
+        definitions[2].sql = "ALTER TABLE watches ADD COLUMN script TEXT; DROP INDEX active_watch;";
         let error = open_with(&path, 11, &definitions).unwrap_err();
         assert!(format!("{error:#}").contains("missing required indexes"));
         let old = open_read(&path).unwrap();
         assert_eq!(version(&old).unwrap(), 2);
         assert_eq!(control(&old).unwrap().generation, 10);
-        assert!(old.prepare("SELECT note FROM watches").is_err());
+        assert!(old.prepare("SELECT script FROM watches").is_err());
         drop(old);
 
-        definitions[2].sql = "ALTER TABLE watches ADD COLUMN note TEXT;";
-        let migrated = open_with(&path, 11, &definitions).unwrap();
-        assert_eq!(version(&migrated).unwrap(), 3);
+        let migrated = open(&path, 11).unwrap();
+        assert_eq!(version(&migrated).unwrap(), SCHEMA);
         assert_eq!(control(&migrated).unwrap().generation, 11);
+        let script: Option<String> = migrated
+            .query_row("SELECT script FROM watches WHERE id=4", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            script.is_none(),
+            "migrating an ordinary watch never attaches a script"
+        );
         let verify = |db: &Connection| {
             let state = control(db).unwrap();
             assert!(state.paused);
@@ -511,7 +527,7 @@ mod tests {
         let error = open_with(&path, 11, &definitions).unwrap_err();
         assert!(format!("{error:#}").contains("read watch database control record"));
         let db = open_read(&path).unwrap();
-        assert_eq!(version(&db).unwrap(), 2);
+        assert_eq!(version(&db).unwrap(), SCHEMA);
         assert_eq!(control(&db).unwrap().generation, 10);
     }
 

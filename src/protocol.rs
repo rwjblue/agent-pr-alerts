@@ -103,6 +103,15 @@ pub enum Request {
         ttl: i64,
         merge_commit: bool,
     },
+    // A second op keeps older daemons from silently dropping the script.
+    AddScript {
+        target: String,
+        script: String,
+        ttl: i64,
+        until: Option<Until>,
+        groups: Vec<Group>,
+        merge_commit: bool,
+    },
     List {
         consumer: String,
         history: bool,

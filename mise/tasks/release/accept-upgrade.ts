@@ -11,11 +11,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { command } from "../../../scripts/command.ts";
 import { nativeBinary, nativePlatform } from "../../../scripts/native-archive.ts";
 
-const [from, to, fromSchemaArg, toSchemaArg, ...extra] = process.argv.slice(2);
-assert(from && to && fromSchemaArg && toSchemaArg && !extra.length,
-  "Usage: mise run release:accept-upgrade <from.tar.gz> <to.tar.gz> <from-schema> <to-schema>");
-const [fromSchema, toSchema] = [Number(fromSchemaArg), Number(toSchemaArg)];
-assert(Number.isSafeInteger(fromSchema) && fromSchema >= 2 && Number.isSafeInteger(toSchema) && toSchema >= fromSchema);
+const [from, to, schemaArg, toSchemaArg, ...extra] = process.argv.slice(2);
+const relative = toSchemaArg === undefined && (schemaArg === "same-schema" || schemaArg === "next-schema");
+const [exactFrom, exactTo] = [Number(schemaArg), Number(toSchemaArg)];
+assert(from && to && !extra.length && (relative ||
+  (Number.isSafeInteger(exactFrom) && exactFrom >= 2 && Number.isSafeInteger(exactTo) && exactTo >= exactFrom)),
+  "Usage: mise run release:accept-upgrade <from.tar.gz> <to.tar.gz> (same-schema | next-schema | <from-schema> <to-schema>)");
 const platform = nativePlatform();
 const scratch = mkdtempSync("/tmp/apa-native-");
 const install = join(scratch, "bin");
@@ -97,9 +98,9 @@ function seed() {
   return { due, expires, now };
 }
 
-function verifyRecovery(before: Serving, now: number) {
+function verifyRecovery(before: Serving, toSchema: number, now: number) {
   const backups = join(profile, "backups");
-  if (fromSchema === toSchema) {
+  if (before.schema === toSchema) {
     assert(!existsSync(backups), "A binary-only swap must not create a schema backup");
     return;
   }
@@ -108,7 +109,7 @@ function verifyRecovery(before: Serving, now: number) {
   assert(entries[0].endsWith(".sqlite3"));
   const db = new DatabaseSync(join(backups, entries[0]), { readOnly: true });
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, fromSchema);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, before.schema);
     assert.equal(db.prepare("PRAGMA integrity_check").get()?.integrity_check, "ok");
     assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
     assert.equal(db.prepare("SELECT generation FROM service_control").get()?.generation, before.generation);
@@ -125,6 +126,10 @@ try {
   unpack(resolve(from), install);
   installed = true;
   const fromVersion = version();
+  const fromSchema = status().installed.schema;
+  assert(Number.isSafeInteger(fromSchema) && fromSchema >= 2, "Expected a managed source schema");
+  if (!relative) assert.equal(fromSchema, exactFrom);
+  const toSchema = relative ? fromSchema + (schemaArg === "next-schema" ? 1 : 0) : exactTo;
   json("service", "start");
   await stop();
   const { due, expires, now } = seed();
@@ -165,7 +170,7 @@ try {
   assert.deepEqual(inbox(), pending);
   assert.deepEqual(inbox("--history"), history);
   assert.deepEqual(snapshot(), { unread: 1, active_watches: 1, cursor: 42, new_unread: 1, paused: false });
-  verifyRecovery(before, now);
+  verifyRecovery(before, toSchema, now);
   assert.deepEqual(json("events", "ack", "42", "--consumer", consumer), { acked: [42] });
   assert.deepEqual(inbox(), []);
   console.log(`${platform}: ${fromVersion} → ${toVersion}, schema ${fromSchema} → ${toSchema}: verified handoff + watch list ${elapsed.toFixed(1)} ms`);
