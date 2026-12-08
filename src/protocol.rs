@@ -94,6 +94,8 @@ pub enum Request {
         ttl: i64,
         until: Until,
         groups: Vec<Group>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all_groups: bool,
     },
     // A separate operation is intentional: old daemons must not interpret
     // a request for a landing commit as a request to watch the PR itself.
@@ -110,6 +112,8 @@ pub enum Request {
         ttl: i64,
         until: Option<Until>,
         groups: Vec<Group>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all_groups: bool,
         merge_commit: bool,
     },
     List {

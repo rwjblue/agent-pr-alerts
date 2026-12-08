@@ -224,6 +224,40 @@ test("Pi auto-watches PR creations by default, with chat and profile opt-outs", 
   await eventually(() => list("profile-off"), rows => rows.length === 1 && rows[0].target.number === 1);
 });
 
+test("Pi forwards explicit event filters without falling back to a broad watch", { timeout: 35_000 }, async t => {
+  const f = await fixture(t);
+  if (entry && !/possible values: all,/.test(await f.cli("watch", "add", "--help"))) {
+    t.skip("Published CLI predates target-aware filters");
+    return;
+  }
+  // Exercise filter errors, not the extension's first auto-start deadline.
+  await f.cli("service", "start");
+  await f.waitForDaemonReady();
+  useFixtureEnv(t, f);
+  const chat = harness(f.dir, "filters");
+  chat.save();
+  chat.emit("session_start");
+  t.after(() => { chat.emit("session_shutdown"); });
+
+  const list = () => f.json<Array<{ groups: string[] }>>("watch", "list", "--consumer", "pi:filters");
+  await assert.rejects(chat.tool("agent_pr_watch", { target: issueUrl, events: ["ci"] }), /allowed groups: comments, state/);
+  await chat.command(`watch ${prUrl} --events all,ci`);
+  assert.match(chat.notices.at(-1) ?? "", /use --events all by itself/);
+  assert.deepEqual(await list(), []);
+
+  const reply = await chat.tool("agent_pr_watch", { target: issueUrl, events: ["comments"] });
+  assert.deepEqual(JSON.parse(reply.content[0].text).groups, ["comments"]);
+  await chat.command(`watch ${prUrl} --events ci`);
+  assert.match(chat.notices.at(-1) ?? "", /events: ci$/);
+  await chat.command(`watch ${prUrl} --events all`);
+  assert.match(chat.notices.at(-1) ?? "", /already uses events: ci/);
+  await chat.command(`watch ${prUrl}`);
+  assert.match(chat.notices.at(-1) ?? "", /events: ci$/);
+  assert.deepEqual((await list()).map(row => row.groups), [["ci"], ["comments"]]);
+  await chat.command("list");
+  assert(chat.pickers.at(-1)?.items.some(item => item.endsWith("events: ci")));
+});
+
 test("Pi scopes to the saved chat; opts in to issue creation, resumes backlog, and does not inherit a fork", { timeout: 35_000 }, async t => {
   const f = await fixture(t);
   useFixtureEnv(t, f, { AGENT_PR_ALERTS_AUTO_WATCH: undefined });
@@ -409,8 +443,10 @@ test("Pi registers a commit or landing SHA, shows commit alerts, and doesn't inf
   assert.deepEqual(await f.json<unknown[]>("watch", "list", "--consumer", "pi:commit"), []);
   await chat.command(`watch ${prUrl} --merge-commit`);
   assert(chat.notices.some(n => n.includes(commitUrl)));
-  const tool = await chat.tool("agent_pr_watch", { target: prUrl, merge_commit: true });
-  assert.equal(JSON.parse(tool.content[0].text).target.sha, sha);
+  const tool = await chat.tool("agent_pr_watch", { target: prUrl, merge_commit: true, events: ["all"] });
+  const watch = JSON.parse(tool.content[0].text);
+  assert.equal(watch.target.sha, sha);
+  assert.deepEqual(watch.groups, ["ci"]);
   await chat.command(`watch ${commitUrl}/?source=example`);
   assert(chat.notices.at(-1)?.includes(commitUrl));
   await chat.command(`watch acme/demo@${sha}`);

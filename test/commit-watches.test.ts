@@ -49,6 +49,8 @@ test("exact commit watches share polls within a repository, not across repositor
   assert.deepEqual(a.groups, ["ci"]);
   const b = await f.json<Watch>("watch", "add", selector, "--consumer", "b");
   assert.notEqual(b.id, a.id);
+  assert.deepEqual((await f.json<Watch>("watch", "add", selector, "--consumer", "b", "--events", "all")).groups, ["ci"]);
+  assert.deepEqual((await watches(f, "b"))[0].groups, ["ci"]);
   await f.cli("watch", "add", `fork/demo@${sha}`, "--consumer", "fork");
   const status = await eventually(f.status, s => s.targets === 2 && s.active_watches === 3 && s.coverage.every(c => c.last_ok_at === epoch));
   assert.match(await f.cli("watch", "list", "--consumer", "a"), /watching CI.*last scan/);
@@ -113,6 +115,8 @@ test("explicit landing watch follows post-merge CI after the PR watch ends", tim
   assert.equal(commit.target.owner, "acme");
   assert.equal(commit.target.repo, "demo");
   assert.equal(commit.target.sha, sha);
+  assert.deepEqual(commit.groups, ["ci"]);
+  assert.deepEqual((await f.json<Watch>("watch", "add", prUrl, "--merge-commit", "--events", "all", "--consumer", "chat")).groups, ["ci"]);
   assert.equal((await f.json<Watch>("watch", "add", url, "--consumer", "chat")).id, commit.id);
   assert.equal((await f.json<{ removed: boolean }>("watch", "remove", prUrl, "--consumer", "chat")).removed, false);
   await eventually(f.status, s => s.coverage.some(c => c.target === url && c.last_ok_at === at));

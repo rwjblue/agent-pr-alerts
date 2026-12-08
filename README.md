@@ -148,7 +148,7 @@ executable, even after you close the terminal. For example, save this as
 Replace both example paths with paths you control, then run:
 
 ```sh
-agent-pr-alerts watch add 'OWNER/REPO#42' --events ci --script /absolute/path/to/callback
+agent-pr-alerts watch add 'https://github.com/OWNER/REPO/pull/42' --script /absolute/path/to/callback
 agent-pr-alerts watch list --script /absolute/path/to/callback
 agent-pr-alerts events inbox --script /absolute/path/to/callback --history
 agent-pr-alerts watch remove 'OWNER/REPO#42' --script /absolute/path/to/callback
@@ -207,7 +207,7 @@ Commit watches report new failures and recoveries from Checks and commit
 statuses attached to that exact SHA. They don't track a moving branch, report
 an all-clear, or stop on the first green scan. Old failures show up in watch
 status, not as unread alerts. Commit watches end at expiry (default seven days)
-or removal. Use `--ttl` to shorten one; the only supported event filter is CI.
+or removal. Use `--ttl` to shorten one.
 
 For commit alerts, keep the CLI and Pi extension up to date. From the managed
 baseline onward, install a new CLI and use it normally: it replaces the
@@ -227,11 +227,33 @@ By default, a watch ends after seven days, or sooner when its PR merges or
 closes or its issue closes. Reading an update doesn't acknowledge it, and stopping
 a watch doesn't erase its inbox.
 
+### Default event groups
+
+A watch gets all supported alerts for what GitHub resolves the target to:
+
+| Target | Event groups |
+| --- | --- |
+| Pull request | `comments` (conversation and inline), `reviews`, `ci`, `state`, `conflicts` |
+| Issue | `comments`, `state` (close and reopen) |
+| Exact commit or a merged PR's landing commit | `ci` (failures and recoveries on that SHA) |
+
+For a narrower watch, specify only the groups you want. For example, to get
+only CI alerts for a PR:
+
+```sh
+agent-pr-alerts watch add 'https://github.com/OWNER/REPO/pull/42' --consumer trial --events ci
+```
+
+Use comma-separated groups or `--events all` by itself for the defaults in the
+table. Unsupported groups are rejected: an issue, for example, can't watch CI.
+`watch list` shows your watch's effective groups. Filters don't change when a
+watch ends: a CI-only PR watch still ends when the PR merges or closes by default.
+
 <details>
 <summary>Manage watches and acknowledge alerts</summary>
 
 ```sh
-agent-pr-alerts watch add 'OWNER/REPO#42' --consumer trial --until expiry --events comments,ci
+agent-pr-alerts watch add 'OWNER/REPO#42' --consumer trial
 agent-pr-alerts watch list --consumer trial --history --json
 agent-pr-alerts events show DELIVERY_ID --consumer trial --json
 agent-pr-alerts events ack DELIVERY_ID --consumer trial
@@ -241,7 +263,8 @@ agent-pr-alerts watch remove 'OWNER/REPO#42' --consumer trial
 - Use `--until merged` to keep watching a PR after an unmerged close, or
   `--until expiry` to ignore terminal states. Seven days is also the maximum.
   Requests for changes and marking a PR ready for review don't stop watches.
-  Re-adding an active watch doesn't extend its lifetime.
+  Re-adding an active watch keeps its lifetime and filters. To change its
+  groups, remove and re-add the watch or use a different recipient.
 - `events follow --consumer trial` streams pending and live deliveries as JSON
   Lines and exits when the consumer has no more watches. Ctrl-C stops the
   viewer, not the watch. Unacknowledged deliveries can replay with the same

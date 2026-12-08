@@ -28,7 +28,14 @@ export async function eventually<T>(check: (remaining: number) => Promise<T> | T
   const end = performance.now() + timeout;
   let last: T | undefined;
   while (end > performance.now()) {
-    last = await check(Math.max(1, Math.floor(end - performance.now())));
+    try {
+      last = await check(Math.max(1, Math.ceil(end - performance.now())));
+    } catch (error) {
+      // A subprocess can use up the remaining wait budget. Report the wait
+      // timeout with the last successful probe, not the subprocess's SIGTERM.
+      if (performance.now() >= end && error instanceof Error && "timedOut" in error && error.timedOut === true) break;
+      throw error;
+    }
     if (ok(last)) return last;
     // Don't start another probe in the last sliver of the budget.
     const remaining = end - performance.now();
@@ -120,7 +127,21 @@ export async function fixture(t: TestContext) {
   await writeFile(clock, String(at));
 
   const run = async (args: string[], budget = 25_000, overrides: NodeJS.ProcessEnv = env) => (await exec(cliPath, args, { env: overrides, timeout: budget })).stdout;
-  const cli = (...args: string[]) => run(args);
+  const cli = async (...args: string[]) => {
+    const deadline = performance.now() + 9_000;
+    for (;;) {
+      try {
+        return await run(args);
+      } catch (error) {
+        // Ordinary fixture commands wait for a busy or cold daemon. Only retry
+        // a request the CLI confirms it never sent, not an application error
+        // or an unknown mutation outcome. Deadline tests call the CLI directly.
+        if (performance.now() >= deadline ||
+          !/service is still updating(?: or starting)?; request was not sent: deadline has elapsed/.test(String(error))) throw error;
+        await delay(40);
+      }
+    }
+  };
   const json = async <T>(...args: string[]) => JSON.parse(await cli(...args, "--json")) as T;
   const status = async (budget = 1_500) => JSON.parse(await run(["doctor", "--json"], Math.min(1_500, budget))) as Status;
   const serviceStatus = async (budget = 1_500, overrides: NodeJS.ProcessEnv = env) => {

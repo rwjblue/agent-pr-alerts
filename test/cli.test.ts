@@ -19,6 +19,69 @@ function follower(env: NodeJS.ProcessEnv, consumer: string) {
 
 const timed = { timeout: 35_000 };
 
+test("watch event defaults and filters follow the resolved target and don't replace an active filter", timed, async t => {
+  const f = await fixture(t);
+  const pr = "https://github.com/acme/demo/pull/1";
+  const issue = "https://github.com/acme/demo/issues/2";
+  const prGroups = ["comments", "reviews", "ci", "state", "conflicts"];
+  const issueGroups = ["comments", "state"];
+  type Watch = { id: number; groups: string[]; expires_at: number; end_reason: string | null; target: { kind: string } };
+  const add = (target: string, consumer: string, ...args: string[]) => f.json<Watch>("watch", "add", target, "--consumer", consumer, ...args);
+  const list = (consumer: string, ...args: string[]) => f.json<Watch[]>("watch", "list", "--consumer", consumer, ...args);
+
+  for (const flags of [["all,ci"], ["all", "--events", "all"]]) {
+    await assert.rejects(add(pr, "invalid", "--events", ...flags), /use --events all by itself/);
+  }
+  for (const target of [issue, "acme/demo#2"]) {
+    await assert.rejects(add(target, "invalid", "--events", "ci"), /issues\/2: ci; allowed groups: comments, state/);
+    await assert.rejects(add(target, "invalid", "--events", "comments,reviews"), /issues\/2: reviews; allowed groups: comments, state/);
+  }
+  assert.deepEqual(await list("invalid"), []);
+
+  const broad = await add("acme/demo#1", "broad");
+  assert.equal(broad.target.kind, "pull");
+  assert.deepEqual(broad.groups, prGroups);
+  const alias = await add("https://github.com/acme/demo/issues/1", "broad", "--events", "all");
+  assert.equal(alias.id, broad.id, "resolve the target before comparing groups");
+  assert.deepEqual(alias.groups, prGroups);
+  assert.equal((await add(pr, "broad", "--events", [...prGroups].reverse().join(","))).id, broad.id);
+  await assert.rejects(add(pr, "broad", "--events", "ci"), /already uses events: comments, reviews, ci, state, conflicts; remove it and re-add/);
+  assert.match(await f.cli("watch", "list", "--consumer", "broad"), /events: comments, reviews, ci, state, conflicts/);
+
+  const numberedIssue = await add("acme/demo#2", "issue");
+  assert.equal(numberedIssue.target.kind, "issue");
+  assert.deepEqual(numberedIssue.groups, issueGroups);
+  assert.deepEqual((await add(issue, "issue", "--events", "all")).groups, issueGroups);
+  assert.deepEqual((await list("issue"))[0].groups, issueGroups);
+
+  const ci = await add(pr, "ci", "--events", "ci", "--ttl", "30m");
+  const retry = await add(pr, "ci");
+  assert.equal(retry.id, ci.id);
+  assert.equal(retry.expires_at, ci.expires_at);
+  assert.deepEqual(retry.groups, ["ci"]);
+  await assert.rejects(add(pr, "ci", "--events", "all"), /already uses events: ci; remove it and re-add/);
+  assert.deepEqual((await list("ci"))[0].groups, ["ci"]);
+
+  const coverage = async () => (await f.status()).coverage.find(row => row.target === pr)!;
+  const ready = await eventually(coverage, row => row?.last_ok_at === epoch);
+  const next = ready.next_poll_at;
+  const target = f.target(1);
+  target.timeline = [comment(1, next - 1)];
+  target.checks = [check(1, "FAILURE", next - 1)];
+  await f.time(next);
+  const events = await eventually(() => f.inbox("broad"), rows => rows.length === 2);
+  assert.deepEqual(events.map(row => row.kind).sort(), ["check_failed", "comment_created"]);
+  assert.deepEqual((await f.inbox("ci")).map(row => row.kind), ["check_failed"]);
+
+  const closeAt = (await coverage()).next_poll_at;
+  Object.assign(target, { state: "CLOSED", closedAt: iso(closeAt - 1) });
+  await f.time(closeAt);
+  await eventually(f.status, status => status.active_watches === 1);
+  assert.equal((await list("ci", "--history"))[0].end_reason, "closed");
+  assert((await f.inbox("broad")).some(row => row.kind === "closed"));
+  assert.deepEqual((await f.inbox("ci")).map(row => row.kind), ["check_failed"]);
+});
+
 test("concurrent first adds share polling, and durable replay outlives active watches", timed, async t => {
   const f = await fixture(t);
   assert.equal((await f.status()).running, false);

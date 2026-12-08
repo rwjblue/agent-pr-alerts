@@ -26,6 +26,13 @@ and GitHub MCP `create_pull_request`, including calls through codemode. Use
 `gh issue create`; `auto default` restores the launch default. Use an explicit
 watch for other creation paths. Opting out doesn't remove existing watches.
 
+A watch gets the [default groups for its target](https://github.com/rwjblue/agent-pr-alerts#default-event-groups).
+To narrow a PR watch, append `--events ci`, or pass `events: ["ci"]` to
+`agent_pr_watch`. Use `all` by itself to explicitly request the defaults with
+an up-to-date CLI. Auto-watch always uses defaults for new watches.
+Re-adding an active watch keeps its filter and lifetime; unwatch and add it
+again to change what it delivers.
+
 Each watch in an open saved chat is active. Pi waits while a turn, queued
 message, editor draft, or prompt dialog is active. Stopping a turn pauses
 wakes until your next prompt or a new watch. Reopening a chat shows unread

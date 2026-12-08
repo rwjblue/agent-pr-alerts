@@ -467,10 +467,11 @@ impl App {
                 ttl,
                 until,
                 groups,
+                all_groups,
             } => {
                 self.add_watch(
                     &target,
-                    Subscription::new(&to, ttl, until, &groups),
+                    Subscription::new(&to, ttl, until, &groups).with_explicit_all(all_groups),
                     AddMode::Numbered,
                 )
                 .await
@@ -498,8 +499,13 @@ impl App {
                 ttl,
                 until,
                 groups,
+                all_groups,
                 merge_commit,
             } => {
+                ensure!(
+                    !all_groups || groups.is_empty(),
+                    "use --events all by itself, not with other event groups"
+                );
                 // The CLI checks executability; avoid potentially blocking file IO here.
                 let to = script::consumer(&script)?;
                 let mode = if merge_commit {
@@ -513,7 +519,7 @@ impl App {
                     ensure!(
                         until.is_none_or(|rule| rule == Until::Expiry)
                             && groups.iter().all(|&group| group == Group::Ci),
-                        "commit watches only support --until expiry and --events ci"
+                        "commit watches only support --until expiry and --events ci or all"
                     );
                     self.add_watch(
                         &target,
@@ -526,6 +532,7 @@ impl App {
                     self.add_watch(
                         &target,
                         Subscription::new(&to, ttl, until.unwrap_or_default(), &groups)
+                            .with_explicit_all(all_groups)
                             .with_script(&script),
                         mode,
                     )

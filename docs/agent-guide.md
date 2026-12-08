@@ -51,10 +51,24 @@ After opening a PR or issue, register the exact URL returned by the successful
 create operation when the operator's instructions call for tracking it (including
 standing instructions to stay on top of CI or reviews). Don't register incidental links.
 
+Watches receive these event groups by default:
+
+| Resolved target | Event groups |
+| --- | --- |
+| Pull request | `comments`, `reviews`, `ci`, `state`, `conflicts` |
+| Issue | `comments`, `state` |
+| Exact commit or landing commit | `ci` |
+
+Only pass a filter when the operator wants a narrower watch. For PR CI only,
+use `events: ["ci"]` with `agent_pr_watch`, or `--events ci` with `watch add`.
+`--events all` is the explicit form of the target's defaults; use it alone.
+Unsupported groups are errors. An existing watch keeps its filter and lifetime
+on re-add. To change the filter, remove and re-add only with the operator's
+permission, or use a separate recipient. Filters don't change stop rules.
+
 Default PR watches alert when GitHub first confirms a merge conflict on the
-open PR, even if the conflict already exists when polling starts. For a
-conflict-only CLI watch, use `--events conflicts`. An unknown or pending
-mergeability result is not a reason to report a conflict or claim it cleared.
+open PR, even if the conflict already exists when polling starts. An unknown
+or pending result is not a reason to report a conflict or claim it cleared.
 A conflict alert does not authorize resolving it or pushing a fix.
 
 For commit CI, pass the GitHub commit URL or `OWNER/REPO@FULL_SHA` to the same
