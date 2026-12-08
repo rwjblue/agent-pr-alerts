@@ -81,6 +81,10 @@ The setup seeds a local inbox while the first service is stopped and schedules
 polls in the future; the upgrade and inbox checks don't contact GitHub. Keep
 the synthetic archives out of release staging and delete them afterward.
 
+The separate [happy-path performance benchmark](docs/performance.md) reports
+startup, registration, and handoff latency. It does not replace the packaged
+correctness checks or make timing on shared runners a required check.
+
 ## Recover a failed release
 
 Retry the failed jobs on the same tag with the original checked artifacts
