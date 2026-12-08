@@ -56,6 +56,12 @@ this example URL with your PR:
 /agent-pr-alerts inbox
 ```
 
+The extension automatically watches new GitHub PRs created through recognized
+tool calls in a saved chat, including drafts. It does not backfill existing PRs.
+Use `/agent-pr-alerts auto off` in a chat to disable future auto-watches there,
+or set `AGENT_PR_ALERTS_AUTO_WATCH=off` before launching Pi to change the default
+across chats. [See supported creation paths and preferences](#watch-and-inbox-reference).
+
 With the extension installed and a CLI that supports `events snapshot`,
 fresh alerts wake the same idle chat. There's no separate wake switch. Pi
 can continue a task such as fixing failing CI if you already asked it to.
@@ -245,11 +251,18 @@ agent-pr-alerts watch remove 'OWNER/REPO#42' --consumer trial
   and `service status` don't start the service. The service exits after its last
   watch and any final review sweep, even with unread deliveries or followers.
 - In Pi, use `/agent-pr-alerts list`, `/agent-pr-alerts unwatch OWNER/REPO#42`,
-  and `/agent-pr-alerts ack DELIVERY_ID`. `/agent-pr-alerts auto on` opts the
-  current chat into watching PRs and issues it creates via direct, successful
-  `gh pr create` or `gh issue create` Bash calls with unambiguous GitHub output.
-  Wrapped commands and MCP tools still need explicit watches. Use
-  `/agent-pr-alerts auto off` to disable this.
+  and `/agent-pr-alerts ack DELIVERY_ID`. Use `/agent-pr-alerts auto status` to
+  see the chat's preference, `auto on` to include issues created with
+  `gh issue create`, or `auto default` to restore the launch default. Changing
+  the preference doesn't remove existing watches. A new chat or fork uses the
+  launch default, not another chat's preference.
+- Pi recognizes `gh pr create` (including line continuations, standalone
+  double-quoted shell variables, and `rtk bypass`), `gh api` POSTs to
+  `repos/OWNER/REPO/pulls` with the JSON response or `--jq .html_url`, and the
+  GitHub MCP `create_pull_request` tool. Calls made through codemode are
+  recognized from the nested tool's own result, not the script's printed
+  output. Browser flows, arbitrary scripts, and compound shell commands are
+  not detected. If one of those creates a PR, register it explicitly.
 
 </details>
 

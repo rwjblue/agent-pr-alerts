@@ -18,6 +18,14 @@ receive confirmed merge conflicts with a CLI that supports them. If an older
 daemon is still running after a CLI upgrade, run `agent-pr-alerts service stop`
 and `agent-pr-alerts service start` with the updated CLI.
 
+New PRs created in a saved chat are watched by default when Pi recognizes the
+successful create result. This covers `gh pr create`, `gh api` REST creates,
+and GitHub MCP `create_pull_request`, including calls through codemode. Use
+`/agent-pr-alerts auto off` to opt out for this chat, or launch Pi with
+`AGENT_PR_ALERTS_AUTO_WATCH=off` to opt out by default. `auto on` also includes
+`gh issue create`; `auto default` restores the launch default. Use an explicit
+watch for other creation paths. Opting out doesn't remove existing watches.
+
 Each watch in an open saved chat is active. Pi waits while a turn, queued
 message, editor draft, or prompt dialog is active. Stopping a turn pauses
 wakes until your next prompt or a new watch. Reopening a chat shows unread

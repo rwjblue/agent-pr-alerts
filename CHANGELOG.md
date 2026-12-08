@@ -20,6 +20,12 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - Agent PR Alerts updates its background service automatically and preserves
   your watches and inbox. ([#25](https://github.com/rwjblue/agent-pr-alerts/pull/25))
 
+### Changed
+
+- Automatically watch PRs created in a saved Pi chat through `gh pr create`,
+  `gh api`, or GitHub MCP. Use `/agent-pr-alerts auto off` to opt out of
+  future auto-watches in that chat. ([#31](https://github.com/rwjblue/agent-pr-alerts/pull/31))
+
 ## [0.1.3] - 2026-12-07
 
 ### Added
