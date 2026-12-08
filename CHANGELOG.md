@@ -26,9 +26,16 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 
 - Agent PR Alerts updates its background service automatically and preserves
-  your watches and inbox. ([#25](https://github.com/rwjblue/agent-pr-alerts/pull/25))
+  your watches and inbox when upgrading a managed profile.
+  ([#25](https://github.com/rwjblue/agent-pr-alerts/pull/25))
 
 ### Changed
+
+- Upgrading from 0.1.x starts a fresh default profile in `agent-pr-alerts/v2`.
+  No cleanup is required; re-add any watches you still want. To discard the
+  old profile, stop the old daemon and remove the old directory before first
+  running 0.2.0. This is a one-time switch: future upgrades migrate state in
+  place. ([#40](https://github.com/rwjblue/agent-pr-alerts/pull/40))
 
 - Automatically watch PRs created in a saved Pi chat through `gh pr create`,
   `gh api`, or GitHub MCP. Use `/agent-pr-alerts auto off` to opt out of

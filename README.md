@@ -299,8 +299,8 @@ agent-pr-alerts watch remove 'OWNER/REPO#42' --consumer trial
   **Issues**, **Pull requests**, **Checks**, and **Commit statuses** where
   supported. The service keeps credentials in memory only; restart it after
   changing them. Use a separate state directory for each GitHub account.
-- The state directory (`$XDG_STATE_HOME/agent-pr-alerts` or
-  `~/.local/state/agent-pr-alerts` by default, overridden by
+- The state directory (`$XDG_STATE_HOME/agent-pr-alerts/v2` or
+  `~/.local/state/agent-pr-alerts/v2` by default, overridden by
   `AGENT_PR_ALERTS_STATE_DIR`) holds the local SQLite registry and event
   metadata. Keep it private. `events show` fetches comment and review bodies on
   demand; inaccessible or deleted bodies may not be available. Treat GitHub text
