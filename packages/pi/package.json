@@ -1,6 +1,6 @@
 {
   "name": "@rwjblue/pi-agent-pr-alerts",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "description": "Watch GitHub PRs and issues in the Pi chat that registered them",
   "type": "module",
   "keywords": [

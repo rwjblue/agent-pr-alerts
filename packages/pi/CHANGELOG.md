@@ -5,6 +5,18 @@ tarball is published there. Some bundle versions never appear on npm.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
+### Changed
+
+- Updating the CLI from 0.1.x starts a fresh default alerts profile. Re-add
+  any ongoing watches; future CLI upgrades preserve watches and inbox history.
+  ([#40](https://github.com/rwjblue/agent-pr-alerts/pull/40))
+
+- Automatically watch PRs created in a saved Pi chat through `gh pr create`,
+  `gh api`, or GitHub MCP. Use `/agent-pr-alerts auto off` to opt out of
+  future auto-watches in that chat. ([#31](https://github.com/rwjblue/agent-pr-alerts/pull/31))
+
 ### Added
 
 - Choose a narrower watch from Pi with `--events` in the watch command or
@@ -21,12 +33,6 @@ tarball is published there. Some bundle versions never appear on npm.
 
 - Keep your unread count and inbox position while Agent PR Alerts updates its
   background service. ([#25](https://github.com/rwjblue/agent-pr-alerts/pull/25))
-
-### Changed
-
-- Automatically watch PRs created in a saved Pi chat through `gh pr create`,
-  `gh api`, or GitHub MCP. Use `/agent-pr-alerts auto off` to opt out of
-  future auto-watches in that chat. ([#31](https://github.com/rwjblue/agent-pr-alerts/pull/31))
 
 ## [0.1.3] - 2026-12-07
 
@@ -62,7 +68,8 @@ tarball is published there. Some bundle versions never appear on npm.
   starting a model turn. Updates wait in the inbox while the chat is closed.
   ([#1](https://github.com/rwjblue/agent-pr-alerts/pull/1))
 
-[unreleased]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.3...HEAD
+[unreleased]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.0...v0.1.2
 [0.1.0]: https://github.com/rwjblue/agent-pr-alerts/tree/v0.1.0

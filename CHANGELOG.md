@@ -5,6 +5,20 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
+### Changed
+
+- Upgrading from 0.1.x starts a fresh default profile in `agent-pr-alerts/v2`.
+  No cleanup is required; re-add any watches you still want. To discard the
+  old profile, stop the old daemon and remove the old directory before first
+  running 0.2.0. This is a one-time switch: future upgrades migrate state in
+  place. ([#40](https://github.com/rwjblue/agent-pr-alerts/pull/40))
+
+- Automatically watch PRs created in a saved Pi chat through `gh pr create`,
+  `gh api`, or GitHub MCP. Use `/agent-pr-alerts auto off` to opt out of
+  future auto-watches in that chat. ([#31](https://github.com/rwjblue/agent-pr-alerts/pull/31))
+
 ### Added
 
 - See which events a watch delivers in `watch add` and `watch list`. Use
@@ -28,18 +42,6 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - Agent PR Alerts updates its background service automatically and preserves
   your watches and inbox when upgrading a managed profile.
   ([#25](https://github.com/rwjblue/agent-pr-alerts/pull/25))
-
-### Changed
-
-- Upgrading from 0.1.x starts a fresh default profile in `agent-pr-alerts/v2`.
-  No cleanup is required; re-add any watches you still want. To discard the
-  old profile, stop the old daemon and remove the old directory before first
-  running 0.2.0. This is a one-time switch: future upgrades migrate state in
-  place. ([#40](https://github.com/rwjblue/agent-pr-alerts/pull/40))
-
-- Automatically watch PRs created in a saved Pi chat through `gh pr create`,
-  `gh api`, or GitHub MCP. Use `/agent-pr-alerts auto off` to opt out of
-  future auto-watches in that chat. ([#31](https://github.com/rwjblue/agent-pr-alerts/pull/31))
 
 ### Fixed
 
@@ -102,7 +104,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
   to summarize new feedback when you're ready.
   ([#1](https://github.com/rwjblue/agent-pr-alerts/pull/1))
 
-[unreleased]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.3...HEAD
+[unreleased]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.0...v0.1.1
