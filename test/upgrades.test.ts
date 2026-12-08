@@ -138,6 +138,7 @@ test("a detached replacement keeps the gate when its caller exits, without dispa
   const bGen = installed.generation + 1;
   const replacementEnv = { ...f.env, ...gate.env, AGENT_PR_ALERTS_TEST_GENERATION: String(bGen) };
   const b = withGeneration(replacementEnv, bGen);
+  const shortWait = withGeneration({ ...replacementEnv, AGENT_PR_ALERTS_TEST_FOREGROUND_WAIT_MS: "100" }, bGen);
   await f.add(1, "original");
   const { serving: old } = await f.waitForDaemonReady();
   const polled = await f.waitForPoll(prUrl);
@@ -150,7 +151,7 @@ test("a detached replacement keeps the gate when its caller exits, without dispa
   createInterface({ input: follower.stdout }).on("line", line => received.push(JSON.parse(line)));
   await eventually(() => received, rows => rows.length === 1);
   const caller = f.trackChild(spawn(cliPath, ["watch", "add", "acme/demo#2", "--consumer", "cancelled", "--json"], {
-    env: { ...replacementEnv, AGENT_PR_ALERTS_TEST_KILL_STARTUP_CALLER: "1" }, stdio: "ignore",
+    env: { ...replacementEnv, AGENT_PR_ALERTS_TEST_FOREGROUND_WAIT_MS: "11000" }, stdio: "ignore",
   }));
   const exited = once(caller, "exit");
   void exited.catch(() => {});
@@ -163,7 +164,7 @@ test("a detached replacement keeps the gate when its caller exits, without dispa
     // Both calls must finish with their own readiness outcome before B can serve.
     const [snapshot] = await Promise.all([
       b("events", "snapshot", "--consumer", "original"),
-      assert.rejects(b("watch", "add", "acme/demo#3", "--consumer", "timed-out", "--json"), /request was not sent/),
+      assert.rejects(shortWait("watch", "add", "acme/demo#3", "--consumer", "timed-out", "--json"), /request was not sent: deadline has elapsed/),
     ]);
     assert.deepEqual(snapshot, { updating: true });
   } finally {
@@ -174,7 +175,7 @@ test("a detached replacement keeps the gate when its caller exits, without dispa
   assert.deepEqual(await b("watch", "list", "--consumer", "timed-out", "--json"), []);
   assert.equal((await b("watch", "list", "--consumer", "original", "--json")).length, 1);
   await eventually(() => received, rows => rows.length === 2);
-  assert.equal(received[1].id, received[0].id, "follow reconnects after more than one CLI readiness budget");
+  assert.equal(received[1].id, received[0].id, "follow reconnects after the parked caller’s shorter deadline expires");
   assert.equal((await b("events", "count", "--consumer", "original")).unread, 1);
 });
 

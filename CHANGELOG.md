@@ -36,6 +36,11 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `watch add` and other foreground commands now wait up to three seconds
+  for the service to start or finish updating, instead of failing after
+  half a second before the request is sent.
+  ([#33](https://github.com/rwjblue/agent-pr-alerts/pull/33))
+
 - Get an error if a watch can't deliver a requested event group, such as
   `ci` on an issue.
   ([#29](https://github.com/rwjblue/agent-pr-alerts/pull/29))

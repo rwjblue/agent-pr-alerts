@@ -6,9 +6,21 @@ use std::process::{Child, Command};
 use std::{io::Write, os::fd::FromRawFd, time::SystemTime};
 use tokio::process::ChildStdout;
 
-pub(super) const WAIT: Duration = Duration::from_millis(500);
+const FOREGROUND_WAIT: Duration = Duration::from_secs(3);
+pub(super) const SNAPSHOT_WAIT: Duration = Duration::from_millis(500);
+pub(super) const STATUS_WAIT: Duration = Duration::from_millis(500);
 const BOOT: Duration = Duration::from_secs(10);
 pub(super) const RECONNECT: Duration = Duration::from_secs(11);
+
+pub(super) fn foreground_wait() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Ok(ms) = env::var("AGENT_PR_ALERTS_TEST_FOREGROUND_WAIT_MS")
+        && let Ok(ms) = ms.parse::<u32>()
+    {
+        return Duration::from_millis(ms.into());
+    }
+    FOREGROUND_WAIT
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -493,6 +505,81 @@ pub(super) async fn replacement_lock(paths: &Paths, detached: bool) -> Result<(F
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_request_can_wait_past_the_old_readiness_cutoff() {
+        // Real Unix socket I/O may need a scheduler turn. Prevent Tokio from
+        // auto-advancing while waiting on it; the test advances time explicitly.
+        let (done, guard) = std::sync::mpsc::channel::<()>();
+        let guard = tokio::task::spawn_blocking(move || guard.recv_timeout(Duration::from_secs(5)));
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = Paths {
+            state: dir.path().into(),
+            socket: dir.path().join("rpc.sock"),
+        };
+        fs::set_permissions(&paths.state, fs::Permissions::from_mode(0o700)).unwrap();
+        let listener = UnixListener::bind(&paths.socket).unwrap();
+        let (observed, hello_received) = tokio::sync::oneshot::channel();
+        let (release, ready) = tokio::sync::oneshot::channel();
+        let daemon = tokio::spawn(async move {
+            let (mut probe, _) = listener.accept().await.unwrap();
+            let _: ControlEnvelope = protocol::read(&mut BufReader::new(&mut probe), 1024)
+                .await
+                .unwrap()
+                .unwrap();
+            observed.send(()).unwrap();
+            ready.await.unwrap();
+            protocol::send(
+                &mut probe,
+                &ControlReply::Hello {
+                    hello: Hello {
+                        release: env!("CARGO_PKG_VERSION").into(),
+                        generation: protocol::generation(),
+                        rpc: vec![protocol::VERSION],
+                        schema: migrations::SCHEMA,
+                        instance: "serving".into(),
+                        pause_epoch: 0,
+                        phase: Phase::Ready,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request: Envelope = protocol::read(&mut BufReader::new(&mut stream), 1024)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.instance, "serving");
+            assert!(matches!(request.request, Request::Count { .. }));
+            protocol::send(
+                &mut stream,
+                &Frame::Ok {
+                    value: json!({"unread": 0, "active_watches": 0}),
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let caller = tokio::spawn(async move {
+            request(
+                &paths,
+                Start::Existing,
+                Request::Count {
+                    consumer: "local".into(),
+                },
+            )
+            .await
+        });
+        hello_received.await.unwrap();
+        tokio::time::advance(Duration::from_millis(750)).await;
+        release.send(()).unwrap();
+        let receipt = caller.await.unwrap().unwrap().unwrap();
+        assert_eq!(receipt["unread"], 0);
+        daemon.await.unwrap();
+        done.send(()).unwrap();
+        guard.await.unwrap().unwrap();
+    }
 
     #[tokio::test]
     async fn readiness_requires_a_matching_socket_hello() {
