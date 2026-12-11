@@ -5,6 +5,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-11
+
 ### Changed
 
 - New default PR watches stay active until seven days pass without observed
@@ -111,7 +113,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
   to summarize new feedback when you're ready.
   ([#1](https://github.com/rwjblue/agent-pr-alerts/pull/1))
 
-[unreleased]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.2.0...HEAD
+[unreleased]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.1...v0.1.2
