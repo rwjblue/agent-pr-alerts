@@ -64,9 +64,9 @@ The bootstrap `hello` is separate from application RPC. A normal call sends `hel
 
 | CLI | Application RPC | Happy path |
 | --- | --- | --- |
-| `watch add` for PR/issue | `add {target, consumer, ttl, until, groups, all_groups?}` (resume) | Daemon checks GitHub actor and resolves the selector, then commits the consumer's watch and signals the scheduler. Returns the committed watch ID. An already-active target/consumer keeps its original TTL and stop rule; an explicit filter updates its saved groups in place. |
+| `watch add` for PR/issue | `add {target, consumer, ttl?, until, groups, all_groups?}` (resume) | Daemon checks GitHub actor and resolves the selector, then commits the consumer's watch and signals the scheduler. Returns the committed watch ID. An already-active target/consumer keeps its expiry policy, current deadline, and stop rule; an explicit filter updates its saved groups in place. |
 | `watch add` for SHA or `--merge-commit` | `add_commit {target, consumer, ttl, merge_commit}` (resume) | Daemon resolves the exact commit or the recorded landing commit, commits a CI-only watch, and returns its ID. Never reinterpret this as `add` on an older daemon. |
-| `watch add --script PATH` | `add_script {target, script, ttl, until, groups, all_groups?, merge_commit}` (resume) | Stores the path on the watch and scopes deliveries by an internal key derived from that exact absolute path. Older daemons must not accept it as an ordinary watch. |
+| `watch add --script PATH` | `add_script {target, script, ttl?, until, groups, all_groups?, merge_commit}` (resume) | Stores the path on the watch and scopes deliveries by an internal key derived from that exact absolute path. Older daemons must not accept it as an ordinary watch. |
 | `watch list [--history]` | `list {consumer, history}` (existing) | Daemon queries saved watches and status for this consumer; renders active watches or includes history. No GitHub request. |
 | `watch remove` | `remove {target, consumer}` (existing) | Daemon resolves the saved alias or ID locally and commits the removal. Future polling for that watch stops; inbox deliveries remain. `removed:false` is an authoritative no-match, not a timeout fallback. |
 
@@ -94,7 +94,7 @@ The bootstrap `hello` is separate from application RPC. A normal call sends `hel
 
 An empty stored `groups` array means the target's default groups; watch responses report the effective list. An optional `all_groups: true` request resets a watch to that marker, whereas an omitted filter leaves its saved groups in place. Filter updates only affect new deliveries and don't reset target polling or remove inbox history.
 
-The independent poller reads due jobs from SQLite, fetches GitHub state, then commits deduplicated facts, per-consumer deliveries, and checkpoints together. It signals followers only after commit. Registration doesn't wait for a completed poll, and inbox reads don't initiate one themselves.
+For new PR registrations, omitted `ttl` means a seven-day inactivity window. An explicit TTL, an issue or commit target, or a watch migrated from the previous schema keeps a fixed deadline. The independent poller reads due jobs from SQLite, fetches GitHub state, then commits deduplicated facts, deadline extensions, per-consumer deliveries, and checkpoints together. A new fact can renew an active, non-stopping PR watch even if its filter suppresses the delivery. The deadline moves to seven days after the event time (observation time if GitHub supplies none), but never backward. It signals followers only after commit. Registration doesn't wait for a completed poll, and inbox reads don't initiate one themselves.
 
 For script watches, only freshly committed delivery IDs go to a bounded
 in-memory dispatcher. It checks the inbox for a manual ACK or watch removal,

@@ -126,9 +126,9 @@ enum WatchCommand {
         target: String,
         #[command(flatten)]
         recipient: Recipient,
-        /// Duration (1s–7d); repeated adds don't renew the watch.
-        #[arg(long,default_value="7d",value_parser=model::ttl)]
-        ttl: i64,
+        /// Fixed deadline (1s–7d). By default PR watches expire after 7d of inactivity; other watches after 7d.
+        #[arg(long, value_parser = model::ttl)]
+        ttl: Option<i64>,
         /// Defaults to terminal for PRs/issues and expiry for commits.
         #[arg(long, value_enum)]
         until: Option<Until>,
@@ -423,7 +423,7 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                     Request::AddCommit {
                         target,
                         consumer,
-                        ttl,
+                        ttl: ttl.unwrap_or(model::MAX_TTL),
                         merge_commit,
                     }
                 } else {

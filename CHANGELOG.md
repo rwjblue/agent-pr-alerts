@@ -5,6 +5,13 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- New default PR watches stay active until seven days pass without observed
+  activity, even when an event filter hides the alerts. Explicit `--ttl`
+  values and existing watches keep their fixed deadlines.
+  ([#41](https://github.com/rwjblue/agent-pr-alerts/pull/41))
+
 ## [0.2.0] - 2026-12-08
 
 ### Changed

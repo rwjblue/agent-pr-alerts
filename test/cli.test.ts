@@ -87,10 +87,66 @@ test("explicit event filters update an active watch without restarting it or rep
   await f.time(closeAt);
   await f.waitForStatus(status => status.active_watches === 1);
   assert.equal((await list("ci", "--history"))[0].end_reason, "closed");
+  const ended = (await list("broad", "--history"))[0];
+  assert.equal(ended.end_reason, "closed");
+  assert.equal(ended.expires_at, next - 1 + 7 * 86_400, "terminal events don't renew the watch");
   assert((await f.inbox("broad")).some(row => row.kind === "closed"));
   const after = await f.inbox("ci");
   assert.deepEqual(after.map(row => row.kind).sort(), ["check_failed", "closed"], "restoring defaults doesn't replay the previously filtered comment");
   assert.deepEqual(after.find(row => row.kind === "check_failed"), inbox[0]);
+});
+
+test("default PR watches expire after seven quiet days, even with filtered activity", timed, async t => {
+  const f = await fixture(t);
+  const day = 86_400;
+  const deadline = epoch + 7 * day;
+  const pr = "https://github.com/acme/demo/pull/1";
+  const issue = "https://github.com/acme/demo/issues/2";
+  const list = async (consumer: string) => (await f.json<{ expires_at: number; end_reason: string | null }[]>(
+    "watch", "list", "--consumer", consumer, "--history",
+  ))[0];
+  const rolling = await f.add(1, "rolling", "--events", "ci");
+  const fixed = await f.add(1, "fixed", "--ttl", "7d");
+  const quiet = await f.add(3, "quiet");
+  const issueWatch = await f.add(2, "issue");
+  for (const watch of [rolling, fixed, quiet, issueWatch]) assert.equal(watch.expires_at, deadline);
+  await f.waitForStatus(s => s.active_watches === 4 && s.coverage.every(c => c.last_ok_at === epoch));
+
+  const activity = epoch + 6 * day;
+  const poll = activity + 10;
+  f.target(1).timeline = [comment(1, activity)];
+  f.target(2).timeline = [comment(2, activity)];
+  await f.time(poll);
+  const { next_poll_at: next } = await f.waitForPoll(pr, poll);
+  await f.waitForPoll(issue, poll);
+  const renewed = activity + 7 * day;
+  assert.equal((await list("rolling")).expires_at, renewed);
+  assert.equal((await list("fixed")).expires_at, deadline);
+  assert.equal((await list("issue")).expires_at, deadline);
+  assert.deepEqual(await f.inbox("rolling"), [], "filtered activity is not delivered");
+  assert.equal((await f.inbox("fixed")).length, 1);
+  assert.equal((await f.inbox("issue")).length, 1);
+  const repeated = await f.add(1, "rolling", "--ttl", "7d");
+  assert.equal(repeated.id, rolling.id);
+  assert.equal(repeated.expires_at, renewed);
+
+  await f.time(next);
+  await f.waitForPoll(pr, next);
+  assert.equal((await list("rolling")).expires_at, renewed, "polling overlap doesn't renew again");
+  await f.time(deadline);
+  await f.waitForStatus(s => s.active_watches === 1);
+  for (const consumer of ["fixed", "quiet", "issue"]) assert.equal((await list(consumer)).end_reason, "expired");
+  assert.equal((await list("rolling")).end_reason, null);
+
+  const push = epoch + 12 * day;
+  f.target(1).head = "new-head";
+  await f.time(push);
+  await f.waitForPoll(pr, push);
+  assert.equal((await list("rolling")).expires_at, push + 7 * day);
+  assert.deepEqual(await f.inbox("rolling"), [], "the push renews the CI-only watch without notifying it");
+  await f.time(push + 7 * day);
+  await f.waitForStop();
+  assert.equal((await list("rolling")).end_reason, "expired");
 });
 
 test("concurrent first adds share polling, and durable replay outlives active watches", timed, async t => {

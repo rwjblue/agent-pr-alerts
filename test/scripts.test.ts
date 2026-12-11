@@ -137,7 +137,7 @@ test("script watches launch only for their effective event filter", timed, async
   const ready = await f.waitForStatus(s => s.active_watches === 2 && s.coverage[0]?.last_ok_at === epoch);
   const at = ready.coverage[0].next_poll_at;
   f.target(1).timeline = [comment(1, at - 1)];
-  f.target(1).checks = [check(1, "FAILURE", at - 1)];
+  f.target(1).checks = [check(1, "FAILURE", at - 2)];
   await f.time(at);
   const actions = await eventually(() => records(output(broad)), rows => rows.length === 2);
   assert.deepEqual(actions.map(row => row.kind).sort(), ["check_failed", "comment_created"]);
@@ -145,6 +145,8 @@ test("script watches launch only for their effective event filter", timed, async
   assert.deepEqual(filtered.map(row => row.kind), ["check_failed"]);
   const history = await f.json<Delivery[]>("events", "inbox", "--script", narrow, "--history");
   assert.deepEqual(history.map(row => row.kind), ["check_failed"]);
+  const [watch] = await f.json<{ expires_at: number }[]>("watch", "list", "--script", narrow);
+  assert.equal(watch.expires_at, at - 1 + 7 * 86_400, "the filtered comment still renews the script watch");
 });
 
 test("an otherwise compatible older daemon cannot silently register an ordinary watch", timed, async () => {
