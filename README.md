@@ -223,9 +223,18 @@ automatically. See the [developer rollout notes](CONTRIBUTING.md#managed-baselin
 
 ## Watch and inbox reference
 
-By default, a watch ends after seven days, or sooner when its PR merges or
-closes or its issue closes. Reading an update doesn't acknowledge it, and stopping
-a watch doesn't erase its inbox.
+By default, a new PR watch expires after seven days without observed activity.
+New activity such as a push, review, comment, or CI failure or recovery restarts
+the timer, even if the watch's event filter hides the alert. Repeat polls,
+reads, and acknowledgements don't restart it. The watch still stops when the PR
+merges or closes unless you change the stop rule.
+
+Issue and commit watches default to a fixed seven-day deadline; issue watches
+also stop on close by default. An explicit `--ttl` sets a fixed deadline from
+registration, even on a PR. Watches created before this change keep their fixed
+deadlines. To switch an existing PR watch to the inactivity timer, remove it and
+add it again without `--ttl`; its old alerts stay in the inbox. Reading an
+update doesn't acknowledge it.
 
 ### Default event groups
 
@@ -263,10 +272,10 @@ agent-pr-alerts watch remove 'OWNER/REPO#42' --consumer trial
 ```
 
 - Use `--until merged` to keep watching a PR after an unmerged close, or
-  `--until expiry` to ignore terminal states. Seven days is also the maximum.
-  Requests for changes and marking a PR ready for review don't stop watches.
-  Re-adding an active watch doesn't renew it or change its stop rule, even if
-  you set a new event filter.
+  `--until expiry` to ignore terminal states. An explicit `--ttl` accepts one
+  second to seven days. Requests for changes and marking a PR ready for review
+  don't stop watches. Re-adding an active watch doesn't reset its deadline or
+  change its expiry policy or stop rule, even if you set a new event filter.
 - `events follow --consumer trial` streams pending and live deliveries as JSON
   Lines and exits when the consumer has no more watches. Ctrl-C stops the
   viewer, not the watch. Unacknowledged deliveries can replay with the same

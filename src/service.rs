@@ -420,7 +420,7 @@ impl App {
             consumer(sub.consumer)?;
         }
         ensure!(
-            (1..=MAX_TTL).contains(&sub.ttl),
+            (1..=MAX_TTL).contains(&sub.ttl.unwrap_or(MAX_TTL)),
             "watch duration must be between 1s and 7d"
         );
         let selector: Selector = input.parse()?;
@@ -490,7 +490,7 @@ impl App {
             } => {
                 self.add_watch(
                     &target,
-                    Subscription::new(&to, ttl, Until::Expiry, &[Group::Ci]),
+                    Subscription::new(&to, Some(ttl), Until::Expiry, &[Group::Ci]),
                     if merge_commit {
                         AddMode::LandingCommit
                     } else {

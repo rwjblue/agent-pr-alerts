@@ -30,6 +30,7 @@ const STEPS: &[Step] = &[
     Step::sql(""),
     Step::sql(include_str!("../../migrations/0002_managed_baseline.sql")),
     Step::sql(include_str!("../../migrations/0003_script_watches.sql")),
+    Step::sql(include_str!("../../migrations/0004_watch_inactivity.sql")),
 ];
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -125,6 +126,10 @@ fn check_schema(db: &Connection, schema: i64) -> Result<()> {
     if schema >= crate::script::SCHEMA {
         db.prepare("SELECT script FROM watches WHERE 0")
             .context("watch database is missing the script column")?;
+    }
+    if schema >= 4 {
+        db.prepare("SELECT renew_on_activity FROM watches WHERE 0")
+            .context("watch database is missing the inactivity policy column")?;
     }
     // Preparing the query checks the required tables and columns without
     // scanning inbox/watch data. Full FK checks are for migrations/backups.
@@ -397,6 +402,31 @@ mod tests {
             .unwrap();
         assert_eq!(version(&db).unwrap(), SCHEMA + 2);
         assert_eq!(control(&db).unwrap().generation, 20);
+    }
+
+    #[test]
+    fn existing_watches_keep_their_fixed_deadlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("watch.sqlite3");
+        let db = open_with(&path, 10, &STEPS[..3]).unwrap();
+        let deadline = 1000 + crate::model::MAX_TTL;
+        db.execute("INSERT INTO targets VALUES ('target', '{}', 1, '{}')", [])
+            .unwrap();
+        db.execute(
+            "INSERT INTO watches(target_id,consumer,registered,expires,until_rule,groups)
+             VALUES ('target','local',1000,?1,'terminal','[]')",
+            [deadline],
+        )
+        .unwrap();
+        drop(db);
+
+        let db = open(&path, 11).unwrap();
+        let saved: (i64, bool) = db
+            .query_row("SELECT expires,renew_on_activity FROM watches", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(saved, (deadline, false));
     }
 
     #[test]

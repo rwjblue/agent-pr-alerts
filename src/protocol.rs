@@ -91,7 +91,10 @@ pub enum Request {
     Add {
         target: String,
         consumer: String,
-        ttl: i64,
+        // Older clients sent a duration even for the default. Preserve a
+        // fixed deadline for those requests, including an explicit 7d.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl: Option<i64>,
         until: Until,
         groups: Vec<Group>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -109,7 +112,8 @@ pub enum Request {
     AddScript {
         target: String,
         script: String,
-        ttl: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl: Option<i64>,
         until: Option<Until>,
         groups: Vec<Group>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

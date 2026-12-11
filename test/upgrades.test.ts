@@ -101,7 +101,8 @@ test("concurrent replacements share the launch gate and keep inbox and poll stat
   void third.catch(() => {});
   f.beforeStop(async () => { await Promise.allSettled([third]); });
   await eventually(() => existsSync(join(barrier, "late-parked")), Boolean, { condition: "third CLI parked at launch gate" });
-  f.target(1).timeline.push(comment(3, checkpoint.last_ok_at + 1));
+  const newActivity = checkpoint.last_ok_at + 1;
+  f.target(1).timeline.push(comment(3, newActivity));
   await f.time(due); // The replacement starts with work already due.
   await writeFile(join(barrier, "release"), "");
   const [newWatches] = await Promise.all([firstTwo, third]);
@@ -111,11 +112,11 @@ test("concurrent replacements share the launch gate and keep inbox and poll stat
   release();
   const { serving: replacement } = await f.waitForDaemonReady({ generation: bGen, previousInstance: oldHello.instance });
   assert.equal((await report(a)).serving?.instance, replacement.instance);
-  const [watch] = await a("watch", "list", "--consumer", consumer, "--json");
-  assert.equal(watch.id, registered.id);
-  assert.equal(watch.expires_at, registered.expires_at);
   const fresh = await eventually(f.inboxProbe(consumer), rows => rows.length === 2);
   assert(fresh[1].id > deliveries[1].id);
+  const [watch] = await a("watch", "list", "--consumer", consumer, "--json");
+  assert.equal(watch.id, registered.id);
+  assert.equal(watch.expires_at, newActivity + 7 * 86_400);
   const history = await f.inbox(consumer, "--history");
   assert.deepEqual(history.map(row => [row.id, row.acked]), [[deliveries[0].id, true], [deliveries[1].id, false], [fresh[1].id, false]]);
   await eventually(() => replay, rows => rows.some(row => row.id === fresh[1].id));
@@ -254,9 +255,9 @@ test("explicit non-admission permits retry, but a lost mutation reply never does
   // The executing CLI cannot read this schema. A compatible newer daemon
   // supplies the pause token over the socket instead.
   const db = new DatabaseSync(join(dir, "watch.sqlite3"));
-  db.exec("PRAGMA user_version=3");
+  db.exec("PRAGMA user_version=5");
   db.close();
-  const hello: Hello = { generation: 21, instance: "fake-instance", phase: "ready", release: "test", schema: 3, rpc: [2], pause_epoch: 7 };
+  const hello: Hello = { generation: 21, instance: "fake-instance", phase: "ready", release: "test", schema: 5, rpc: [2], pause_epoch: 7 };
   let sent = 0;
   const server = createServer(socket => {
     createInterface({ input: socket }).once("line", line => {

@@ -10,7 +10,7 @@ pub struct Store(Connection);
 
 pub struct Subscription<'a> {
     pub consumer: &'a str,
-    pub ttl: i64,
+    pub ttl: Option<i64>,
     pub until: Until,
     pub groups: &'a [Group],
     pub all_groups: bool,
@@ -18,7 +18,7 @@ pub struct Subscription<'a> {
 }
 
 impl<'a> Subscription<'a> {
-    pub fn new(consumer: &'a str, ttl: i64, until: Until, groups: &'a [Group]) -> Self {
+    pub fn new(consumer: &'a str, ttl: Option<i64>, until: Until, groups: &'a [Group]) -> Self {
         Self {
             consumer,
             ttl,
@@ -188,6 +188,8 @@ impl Store {
             all_groups,
             script,
         } = subscription;
+        let renew_on_activity = target.is_pull() && ttl.is_none();
+        let ttl = ttl.unwrap_or(MAX_TTL);
         consumer(to)?;
         ensure!(
             (1..=MAX_TTL).contains(&ttl),
@@ -269,7 +271,7 @@ impl Store {
         } else {
             // An explicit new registration can replace a draining watch without dropping its inbox.
             tx.execute("UPDATE watches SET ended=?3, drain_until=NULL, incomplete=1 WHERE target_id=?1 AND consumer=?2 AND ended IS NULL AND reason IS NOT NULL", params![target.id,to,at])?;
-            tx.execute("INSERT INTO watches(target_id,consumer,registered,expires,until_rule,groups,script) VALUES (?1,?2,?3,?4,?5,?6,?7)", params![target.id,to,at,at+ttl,serde_json::to_string(&until)?,serde_json::to_string(groups)?,script])?;
+            tx.execute("INSERT INTO watches(target_id,consumer,registered,expires,until_rule,groups,script,renew_on_activity) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![target.id,to,at,at+ttl,serde_json::to_string(&until)?,serde_json::to_string(groups)?,script,renew_on_activity])?;
             tx.last_insert_rowid()
         };
         let item = tx.query_row(&format!("{WATCH} WHERE w.id=?1"), [id], watch)?;
@@ -488,7 +490,7 @@ impl Store {
         // On the same provider timestamp, order content before a terminal state change.
         facts.sort_by_key(|f| (f.source_at.unwrap_or(at), f.kind.terminal().is_some()));
         let items = {
-            let mut stmt = tx.prepare("SELECT id,registered,expires,until_rule,groups,cutoff,script IS NOT NULL FROM watches WHERE target_id=?1 AND ended IS NULL ORDER BY id")?;
+            let mut stmt = tx.prepare("SELECT id,registered,expires,until_rule,groups,cutoff,script IS NOT NULL,renew_on_activity FROM watches WHERE target_id=?1 AND ended IS NULL ORDER BY id")?;
             stmt.query_map([&job.target.id], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -498,11 +500,12 @@ impl Store {
                     json::<Vec<Group>>(r, 4)?,
                     r.get::<_, Option<i64>>(5)?,
                     r.get::<_, bool>(6)?,
+                    r.get::<_, bool>(7)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let mut new_events = std::collections::HashMap::new();
+        let mut new_events = Vec::new();
         for fact in &facts {
             if !items.iter().any(|(_, start, expires, ..)| {
                 (*start..*expires).contains(&fact.source_at.unwrap_or(at))
@@ -514,10 +517,10 @@ impl Store {
                 params![job.target.id, fact.key, at, serde_json::to_string(fact)?],
             )? > 0
             {
-                new_events.insert(fact.key.as_str(), tx.last_insert_rowid());
+                new_events.push((fact, tx.last_insert_rowid()));
             }
         }
-        for (id, start, expiry, until, groups, prior_cutoff, scripted) in items {
+        for (id, start, expiry, until, groups, prior_cutoff, scripted, renew_on_activity) in items {
             let terminal = if prior_cutoff.is_some() {
                 None
             } else {
@@ -530,28 +533,33 @@ impl Store {
                     .or_else(|| terminal_state.filter(|(s, _)| until.stops(*s)))
             };
             let cutoff = prior_cutoff.or_else(|| terminal.map(|(_, t)| t));
-            for fact in &facts {
-                let observed_time = fact.source_at.unwrap_or(at);
-                if observed_time < start
-                    || observed_time >= expiry
-                    || cutoff.is_some_and(|cut| observed_time > cut)
+            let mut next_expiry = expiry;
+            let groups = job.target.kind.effective_groups(&groups);
+            for &(fact, event) in &new_events {
+                let activity_at = fact.source_at.unwrap_or(at);
+                if activity_at < start
+                    || activity_at >= expiry
+                    || cutoff.is_some_and(|cut| activity_at > cut)
                 {
                     continue;
                 }
-                if !job
-                    .target
-                    .kind
-                    .effective_groups(&groups)
-                    .contains(&fact.kind.group())
-                {
-                    continue;
+                // Real PR activity counts even when this watch filters out the alert.
+                // A watch that's stopping keeps its original final-sweep deadline.
+                if renew_on_activity && cutoff.is_none() {
+                    next_expiry = next_expiry.max(activity_at.min(at) + MAX_TTL);
                 }
-                if let Some(event) = new_events.get(fact.key.as_str()) {
+                if groups.contains(&fact.kind.group()) {
                     let inserted = tx.execute("INSERT OR IGNORE INTO deliveries(watch_id,event_id,consumer) SELECT w.id,?2,w.consumer FROM watches w WHERE w.id=?1", params![id,event])?;
                     if scripted && inserted > 0 {
                         scripts.push(tx.last_insert_rowid());
                     }
                 }
+            }
+            if next_expiry > expiry {
+                tx.execute(
+                    "UPDATE watches SET expires=?2 WHERE id=?1",
+                    params![id, next_expiry],
+                )?;
             }
             if let Some((state, ts)) = terminal {
                 let reason = if state == State::Merged {
@@ -616,7 +624,7 @@ mod tests {
             .add(
                 &t,
                 "alice/demo#5",
-                Subscription::new("pi:a", 200, Until::Terminal, &[]),
+                Subscription::new("pi:a", Some(200), Until::Terminal, &[]),
                 1000,
             )
             .unwrap();
@@ -624,7 +632,7 @@ mod tests {
             .add(
                 &t,
                 "alice/demo#5",
-                Subscription::new("pi:a", 400, Until::Terminal, &[]),
+                Subscription::new("pi:a", Some(400), Until::Terminal, &[]),
                 1010,
             )
             .unwrap();
@@ -633,7 +641,7 @@ mod tests {
             .add(
                 &t,
                 "alice/demo#5",
-                Subscription::new("pi:b", 400, Until::Expiry, &[]),
+                Subscription::new("pi:b", Some(400), Until::Expiry, &[]),
                 1000,
             )
             .unwrap();
@@ -719,7 +727,7 @@ mod tests {
                 .add(
                     &target,
                     "alice/demo#5",
-                    Subscription::new(&to, 120, Until::Expiry, &[]).with_script(path),
+                    Subscription::new(&to, Some(120), Until::Expiry, &[]).with_script(path),
                     1000,
                 )
                 .unwrap();
@@ -752,13 +760,81 @@ mod tests {
     }
 
     #[test]
+    fn inactivity_uses_new_fact_time_and_does_not_replay_or_revive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test");
+        let mut db = Store::open(&path).unwrap();
+        let target = Target {
+            kind: TargetKind::Pull { number: 5 },
+            ..target()
+        };
+        let start = 1000;
+        db.add(
+            &target,
+            "alice/demo#5",
+            Subscription::new("local", None, Until::Terminal, &[]),
+            start,
+        )
+        .unwrap();
+        let expiry = |db: &Store| db.list("local", true).unwrap()[0].expires_at;
+        let job = db.jobs(start).unwrap().remove(0);
+        let comment = |key: &str, source_at| Fact {
+            key: key.into(),
+            kind: EventKind::CommentCreated,
+            source_at,
+            node_id: None,
+            details: value!({}),
+        };
+        let activity = start + 6 * DAY;
+        let detected = activity + 300;
+        db.save(
+            &job,
+            vec![comment("new", Some(activity))],
+            None,
+            false,
+            detected,
+        )
+        .unwrap();
+        assert_eq!(expiry(&db), activity + MAX_TTL);
+        let observed = comment("no timestamp", None);
+        db.save(&job, vec![observed.clone()], None, false, detected + 1)
+            .unwrap();
+        assert_eq!(expiry(&db), detected + 1 + MAX_TTL);
+        drop(db);
+        let mut db = Store::open(&path).unwrap();
+        db.save(
+            &job,
+            vec![observed, comment("late older fact", Some(activity - DAY))],
+            None,
+            false,
+            detected + 2,
+        )
+        .unwrap();
+        assert_eq!(expiry(&db), detected + 1 + MAX_TTL);
+        let deadline = expiry(&db);
+        db.save(
+            &job,
+            vec![comment("arrived too late", Some(deadline - 1))],
+            None,
+            false,
+            deadline,
+        )
+        .unwrap();
+        assert_eq!(
+            db.list("local", true).unwrap()[0].end_reason.as_deref(),
+            Some("expired")
+        );
+        assert!(db.jobs(deadline).unwrap().is_empty());
+    }
+
+    #[test]
     fn expired_watch_neither_polls_nor_receives() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = Store::open(&dir.path().join("test")).unwrap();
         db.add(
             &target(),
             "alice/demo#5",
-            Subscription::new("local", 1, Until::Terminal, &[]),
+            Subscription::new("local", Some(1), Until::Terminal, &[]),
             100,
         )
         .unwrap();

@@ -43,10 +43,13 @@ agent-pr-alerts watch remove 'OWNER/REPO#42' --consumer CONSUMER
 ```
 
 `watch add` starts the service automatically. Issue URLs and
-`'OWNER/REPO#NUMBER'` also work. The default is seven days or until a PR merges
-or closes, or an issue closes. Use `--ttl 2d` to shorten a watch,
-`--until merged` for a PR that should keep watching after an unmerged close, or
-`--until expiry` to ignore early stops. A request for changes is not terminal.
+`'OWNER/REPO#NUMBER'` also work. By default, a PR watch expires after seven
+quiet days. New PR activity restarts the timer even if the alert is filtered
+out. Issues and commits default to a fixed seven-day deadline. Use `--ttl 2d`
+to set a fixed deadline instead. PR watches still stop on merge or close, and
+issue watches on close. Use `--until merged` for a PR that should keep watching
+after an unmerged close, or `--until expiry` to ignore early stops. A request
+for changes is not terminal.
 After opening a PR or issue, register the exact URL returned by the successful
 create operation when the operator's instructions call for tracking it (including
 standing instructions to stay on top of CI or reviews). Don't register incidental links.
