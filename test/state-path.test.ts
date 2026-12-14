@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { rmSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { promisify } from "node:util";
-import { cliPath } from "./github-fixture.ts";
+import { cliPath, registerActiveDaemonCleanup, stopDaemonSync } from "./github-fixture.ts";
 
 const exec = promisify(execFile);
 
@@ -20,9 +21,20 @@ test("the v2 default leaves the legacy profile intact and respects an exact over
   const run = async (args: string[], overrides: NodeJS.ProcessEnv = {}) =>
     JSON.parse((await exec(cliPath, [...args, "--json"], { env: { ...env, ...overrides }, timeout: 8_000 })).stdout);
   let started = false;
+  const unregisterCleanup = registerActiveDaemonCleanup(() => {
+    if (started) stopDaemonSync(cliPath, env);
+    try { rmSync(root, { recursive: true, force: true }); } catch { /* Best-effort temp cleanup. */ }
+  });
   t.after(async () => {
     try { if (started) assert.equal((await run(["service", "stop"])).stopped, true); }
-    finally { await rm(root, { recursive: true, force: true }); }
+    catch (error) {
+      if (started) stopDaemonSync(cliPath, env);
+      throw error;
+    }
+    finally {
+      unregisterCleanup();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   await mkdir(legacy, { recursive: true, mode: 0o700 });
