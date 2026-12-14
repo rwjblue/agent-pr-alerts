@@ -371,6 +371,7 @@ pub enum EventKind {
     ReviewCommentCreated,
     CheckFailed,
     CheckRecovered,
+    ChecksPassed,
     MergeConflictDetected,
     HeadChanged,
     ReadyForReview,
@@ -384,7 +385,7 @@ impl EventKind {
         match self {
             Self::CommentCreated | Self::ReviewCommentCreated => Group::Comments,
             Self::ReviewSubmitted | Self::ReviewDismissed => Group::Reviews,
-            Self::CheckFailed | Self::CheckRecovered => Group::Ci,
+            Self::CheckFailed | Self::CheckRecovered | Self::ChecksPassed => Group::Ci,
             Self::MergeConflictDetected => Group::Conflicts,
             Self::HeadChanged
             | Self::ReadyForReview
@@ -410,6 +411,7 @@ impl EventKind {
             Self::ReviewCommentCreated => "new inline review comment",
             Self::CheckFailed => "check failed",
             Self::CheckRecovered => "check recovered",
+            Self::ChecksPassed => "all checks passed",
             Self::MergeConflictDetected => "merge conflict detected",
             Self::HeadChanged => "head changed",
             Self::ReadyForReview => "ready for review",
@@ -541,6 +543,12 @@ pub struct PollState {
     pub ci_signature: Option<String>,
     pub ci_next_full: i64,
     #[serde(default)]
+    pub ci_passed_sha: Option<String>,
+    #[serde(default)]
+    pub ci_passed_episode: u64,
+    #[serde(default)]
+    pub ci_saw_non_green: bool,
+    #[serde(default)]
     pub check_scan: Option<CheckScan>,
     #[serde(default)]
     pub pending_reviews: BTreeSet<String>,
@@ -643,12 +651,18 @@ mod tests {
         let fields = legacy.as_object_mut().unwrap();
         fields.remove("conflict_active");
         fields.remove("conflict_episode");
+        fields.remove("ci_passed_sha");
+        fields.remove("ci_passed_episode");
+        fields.remove("ci_saw_non_green");
         fields.insert("head".into(), serde_json::json!("existing-head"));
         let poll: PollState = serde_json::from_value(legacy).unwrap();
         assert_eq!(poll.head.as_deref(), Some("existing-head"));
         assert_eq!(poll.timeline_checkpoint, 123);
         assert!(!poll.conflict_active);
         assert_eq!(poll.conflict_episode, 0);
+        assert_eq!(poll.ci_passed_sha, None);
+        assert_eq!(poll.ci_passed_episode, 0);
+        assert!(!poll.ci_saw_non_green);
     }
 
     #[test]

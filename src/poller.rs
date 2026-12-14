@@ -145,7 +145,13 @@ async fn poll_commits(app: &App, jobs: Vec<Job>) -> Result<()> {
         if result.is_ok() {
             job.poll.last_ok = Some(at);
         }
-        let facts = apply_first_check_page(&mut job.poll, CheckSubject::Commit(sha), result, at);
+        let facts = apply_first_check_page(
+            &mut job.poll,
+            CheckSubject::Commit(sha),
+            result,
+            job.registered_at,
+            at,
+        );
         if has_recent_new_fact(app, &job, &facts, at)? {
             job.poll.last_change = at;
         }
@@ -218,7 +224,7 @@ async fn continue_checks(app: &App, jobs: Vec<Job>) -> Result<()> {
                 } else {
                     page.checks
                 };
-                facts = apply_checks(&mut job.poll, subject, checks, complete);
+                facts = apply_checks(&mut job.poll, subject, checks, complete, job.registered_at);
                 if complete {
                     job.poll.ci_next_full = at + HEAVY_SWEEP;
                     job.poll.ci_signature = Some(scan.signature);
@@ -353,6 +359,9 @@ fn apply_base(app: &App, job: &mut Job, base: Base) -> Result<()> {
         poll.failures.clear();
         poll.ci_signature = None;
         poll.check_scan = None;
+        poll.ci_passed_sha = None;
+        poll.ci_passed_episode = 0;
+        poll.ci_saw_non_green = false;
     }
     if job.target.is_pull() {
         if base.state != State::Open {
@@ -416,6 +425,7 @@ fn apply_base(app: &App, job: &mut Job, base: Base) -> Result<()> {
         poll,
         CheckSubject::Head(base.head.as_deref().unwrap_or_default()),
         base.ci,
+        job.registered_at,
         at,
     ));
     if head_changed || poll.state != Some(base.state) {
@@ -460,10 +470,24 @@ enum CheckSubject<'a> {
     Commit(&'a str),
 }
 
+impl<'a> CheckSubject<'a> {
+    fn field_and_sha(self) -> (&'static str, &'a str) {
+        match self {
+            Self::Head(sha) => ("head_sha", sha),
+            Self::Commit(sha) => ("commit_sha", sha),
+        }
+    }
+
+    fn sha(self) -> &'a str {
+        self.field_and_sha().1
+    }
+}
+
 fn apply_first_check_page(
     poll: &mut PollState,
     subject: CheckSubject<'_>,
     page: Result<Option<CheckPage>>,
+    registered_at: i64,
     at: i64,
 ) -> Vec<Fact> {
     match page {
@@ -477,7 +501,7 @@ fn apply_first_check_page(
                     .collect::<HashSet<_>>()
                     .len()
                     == page.checks.len();
-            let facts = apply_checks(poll, subject, page.checks.clone(), complete);
+            let facts = apply_checks(poll, subject, page.checks.clone(), complete, registered_at);
             if complete {
                 poll.check_scan = None;
                 poll.ci_next_full = at + HEAVY_SWEEP;
@@ -517,6 +541,10 @@ fn apply_first_check_page(
         Ok(None) => {
             poll.check_scan = None;
             poll.ci_error = None;
+            if !subject.sha().is_empty() {
+                poll.ci_saw_non_green = true;
+                poll.ci_passed_sha = None;
+            }
             Vec::new()
         }
         Err(err) => {
@@ -531,14 +559,27 @@ fn apply_checks(
     subject: CheckSubject<'_>,
     checks: Vec<Check>,
     complete: bool,
+    registered_at: i64,
 ) -> Vec<Fact> {
     let mut facts = Vec::new();
     let mut present = HashSet::new();
     let mut successes = HashMap::<String, Vec<Check>>::new();
     let mut failed = HashSet::new();
+    let check_count = checks.len();
+    let mut passed_count = 0usize;
+    let mut has_pending = false;
+    let mut has_failed = false;
+    let mut completed_at: Option<i64> = None;
     for check in checks {
         present.insert(check.id.clone());
+        if let Some(at) = check.at {
+            completed_at = Some(completed_at.map_or(at, |prev| prev.max(at)));
+        }
+        if check.outcome == Outcome::Pending {
+            has_pending = true;
+        }
         if check.outcome == Outcome::Failed {
+            has_failed = true;
             failed.insert(check.logical.clone());
             let changed = poll.checks.get(&check.id).is_none_or(|old| {
                 old.outcome != Outcome::Failed || old.at != check.at || old.verdict != check.verdict
@@ -555,12 +596,17 @@ fn apply_checks(
             }
         }
         if check.outcome == Outcome::Passed {
+            passed_count += 1;
             successes
                 .entry(check.logical.clone())
                 .or_default()
                 .push(check.clone());
         }
         poll.checks.insert(check.id.clone(), check);
+    }
+    if has_pending || has_failed {
+        poll.ci_saw_non_green = true;
+        poll.ci_passed_sha = None;
     }
     if complete {
         poll.checks.retain(|id, _| present.contains(id));
@@ -578,15 +624,40 @@ fn apply_checks(
                 facts.push(check_fact(check, subject, EventKind::CheckRecovered));
             }
         }
+        let all_green = check_count > 0 && !has_pending && !has_failed && passed_count > 0;
+        let (field, sha) = subject.field_and_sha();
+        if !all_green {
+            poll.ci_saw_non_green = true;
+            poll.ci_passed_sha = None;
+        } else if !sha.is_empty() && poll.ci_passed_sha.as_deref() != Some(sha) {
+            let is_fresh =
+                poll.ci_saw_non_green || completed_at.is_some_and(|t| t >= registered_at);
+            poll.ci_passed_sha = Some(sha.to_owned());
+            if is_fresh {
+                poll.ci_passed_episode += 1;
+                facts.push(Fact {
+                    key: format!(
+                        "ChecksPassed:{sha}:{}:{:?}",
+                        poll.ci_passed_episode, completed_at
+                    ),
+                    kind: EventKind::ChecksPassed,
+                    source_at: completed_at.filter(|&t| t >= registered_at),
+                    node_id: None,
+                    details: json!({
+                        (field): sha,
+                        "check_count": check_count,
+                        "passed_count": passed_count,
+                        "completed_at": completed_at,
+                    }),
+                });
+            }
+        }
     }
     facts
 }
 
 fn check_fact(c: &Check, subject: CheckSubject<'_>, kind: EventKind) -> Fact {
-    let (field, sha) = match subject {
-        CheckSubject::Head(sha) => ("head_sha", sha),
-        CheckSubject::Commit(sha) => ("commit_sha", sha),
-    };
+    let (field, sha) = subject.field_and_sha();
     Fact {
         key: format!("{kind:?}:{sha}:{}:{}:{:?}", c.id, c.verdict, c.at),
         kind,
@@ -684,13 +755,21 @@ mod tests {
             url: None,
         }
     }
+
     #[test]
     fn detects_per_run_failure_and_does_not_infer_recovery_from_a_missing_page() {
         let mut state = PollState::default();
         let a = check("1", "a", Outcome::Failed, 100);
         let b = check("2", "b", Outcome::Failed, 110);
         assert_eq!(
-            apply_checks(&mut state, CheckSubject::Head("sha"), vec![a.clone()], true).len(),
+            apply_checks(
+                &mut state,
+                CheckSubject::Head("sha"),
+                vec![a.clone()],
+                true,
+                50
+            )
+            .len(),
             1
         );
         let events = apply_checks(
@@ -698,6 +777,7 @@ mod tests {
             CheckSubject::Head("sha"),
             vec![a.clone(), b],
             true,
+            50,
         );
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].details["name"], "b");
@@ -707,13 +787,161 @@ mod tests {
                 &mut state,
                 CheckSubject::Head("sha"),
                 vec![success.clone()],
-                false
+                false,
+                50
             )
             .is_empty()
         );
-        assert_eq!(
-            apply_checks(&mut state, CheckSubject::Head("sha"), vec![success], true)[0].kind,
-            EventKind::CheckRecovered
+        let recovered = apply_checks(
+            &mut state,
+            CheckSubject::Head("sha"),
+            vec![success],
+            true,
+            50,
         );
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0].kind, EventKind::CheckRecovered);
+        assert_eq!(recovered[1].kind, EventKind::ChecksPassed);
+    }
+
+    #[test]
+    fn checks_passed_emits_once_on_pending_to_green_and_skips_partial_pages() {
+        let sha256 = "0123456789abcdef".repeat(4);
+        let mut state = PollState::fresh(100);
+        let pending = vec![
+            check("1", "lint", Outcome::Passed, 105),
+            check("2", "test", Outcome::Pending, 105),
+        ];
+        assert!(
+            apply_checks(&mut state, CheckSubject::Head(&sha256), pending, true, 100).is_empty()
+        );
+        assert!(state.ci_saw_non_green);
+
+        let green = vec![
+            check("1", "lint", Outcome::Passed, 105),
+            check("2", "test", Outcome::Passed, 115),
+            check("3", "skipped", Outcome::Other, 110),
+        ];
+        assert!(
+            apply_checks(
+                &mut state,
+                CheckSubject::Head(&sha256),
+                green[..2].to_vec(),
+                false,
+                100
+            )
+            .is_empty(),
+            "partial pages must not emit checks_passed"
+        );
+
+        let emitted = apply_checks(
+            &mut state,
+            CheckSubject::Head(&sha256),
+            green.clone(),
+            true,
+            100,
+        );
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].kind, EventKind::ChecksPassed);
+        assert_eq!(emitted[0].source_at, Some(115));
+        assert_eq!(emitted[0].details["head_sha"], sha256);
+        assert_eq!(emitted[0].details["check_count"], 3);
+        assert_eq!(emitted[0].details["passed_count"], 2);
+        assert_eq!(emitted[0].details["completed_at"], 115);
+
+        assert!(
+            apply_checks(&mut state, CheckSubject::Head(&sha256), green, true, 100).is_empty(),
+            "steady-state green polls must not duplicate checks_passed"
+        );
+    }
+
+    #[test]
+    fn checks_passed_baseline_suppresses_historical_green_and_catches_fast_ci_or_reruns() {
+        let sha = "a".repeat(40);
+        let mut historical = PollState::fresh(200);
+        let old_green = vec![check("1", "ci", Outcome::Passed, 150)];
+        assert!(
+            apply_checks(
+                &mut historical,
+                CheckSubject::Commit(&sha),
+                old_green.clone(),
+                true,
+                200
+            )
+            .is_empty()
+        );
+        assert_eq!(historical.ci_passed_sha.as_deref(), Some(sha.as_str()));
+        assert!(
+            apply_checks(
+                &mut historical,
+                CheckSubject::Commit(&sha),
+                old_green,
+                true,
+                200
+            )
+            .is_empty()
+        );
+
+        // Rerun transitions passed -> pending -> passed and emits once.
+        assert!(
+            apply_checks(
+                &mut historical,
+                CheckSubject::Commit(&sha),
+                vec![check("2", "ci", Outcome::Pending, 250)],
+                false,
+                200
+            )
+            .is_empty()
+        );
+        let rerun = apply_checks(
+            &mut historical,
+            CheckSubject::Commit(&sha),
+            vec![check("2", "ci", Outcome::Passed, 260)],
+            true,
+            200,
+        );
+        assert_eq!(rerun.len(), 1);
+        assert_eq!(rerun[0].kind, EventKind::ChecksPassed);
+        assert_eq!(rerun[0].details["commit_sha"], sha);
+        assert_eq!(rerun[0].details["completed_at"], 260);
+
+        // Fast CI finishing at or after registered_at emits on the first green poll.
+        let mut fast = PollState::fresh(200);
+        let fast_events = apply_checks(
+            &mut fast,
+            CheckSubject::Head(&sha),
+            vec![check("1", "ci", Outcome::Passed, 200)],
+            true,
+            200,
+        );
+        assert_eq!(fast_events.len(), 1);
+        assert_eq!(fast_events[0].kind, EventKind::ChecksPassed);
+
+        // Empty rollup or Other-only checks never emit checks_passed, but arm subsequent green.
+        let mut empty = PollState::fresh(300);
+        assert!(
+            apply_first_check_page(&mut empty, CheckSubject::Head(&sha), Ok(None), 300, 300)
+                .is_empty()
+        );
+        assert!(empty.ci_saw_non_green);
+        assert!(
+            apply_checks(
+                &mut empty,
+                CheckSubject::Head(&sha),
+                vec![check("1", "skip", Outcome::Other, 305)],
+                true,
+                300
+            )
+            .is_empty()
+        );
+        let after_empty = apply_checks(
+            &mut empty,
+            CheckSubject::Head(&sha),
+            vec![check("2", "ci", Outcome::Passed, 310)],
+            true,
+            300,
+        );
+        assert_eq!(after_empty.len(), 1);
+        assert_eq!(after_empty[0].kind, EventKind::ChecksPassed);
     }
 }

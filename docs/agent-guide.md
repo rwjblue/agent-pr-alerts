@@ -84,8 +84,8 @@ test merge or current base tip, or silently queue a handoff. Confirm the
 resolved commit, and use its URL or watch ID to stop watching it.
 
 Commit watches run until removal or expiry, not first green. They report
-observed CI failures and recoveries on that SHA, not PR activity or all-clear
-signals. Report any already-failing checks from the watch status if relevant;
+observed CI failures, recoveries, and all-checks-passed rollups on that SHA, not
+PR activity. Report any already-failing checks from the watch status if relevant;
 those aren't unread inbox deliveries.
 
 `events inbox` lists pending delivery IDs. If the page is full, pass its last

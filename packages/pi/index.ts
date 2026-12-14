@@ -34,6 +34,7 @@ type AgentPrAlertsBridge = {
 const labels: Record<string, string> = {
   comment_created: "new comment", review_submitted: "review submitted", review_dismissed: "review dismissed",
   review_comment_created: "inline comment", check_failed: "check failed", check_recovered: "check recovered",
+  checks_passed: "all checks passed",
   merge_conflict_detected: "merge conflict detected",
   head_changed: "new head commit", ready_for_review: "ready for review",
   closed: "closed", reopened: "reopened", merged: "merged",
@@ -220,9 +221,15 @@ function targetUrl(target: WatchTarget): string {
 }
 
 function description(event: Delivery): string {
-  const suffix = event.details.verdict ?? event.details.name ?? event.details.path;
+  let suffix: unknown = event.details.verdict ?? event.details.name ?? event.details.path;
+  if (suffix === undefined && event.kind === "checks_passed" &&
+    typeof event.details.passed_count === "number" && typeof event.details.check_count === "number") {
+    suffix = event.details.passed_count === event.details.check_count
+      ? `${event.details.passed_count} passed`
+      : `${event.details.passed_count}/${event.details.check_count} passed`;
+  }
   const repo = event.target_url.slice("https://github.com/".length).replace(/\/(pull|issues)\//, "#")
-    .replace(/\/commit\/([0-9a-f]{12})[0-9a-f]{28}$/i, "@$1");
+    .replace(/\/commit\/([0-9a-f]{12})[0-9a-f]{28,52}$/i, "@$1");
   return `${repo}: ${labels[event.kind] ?? "GitHub update"}${typeof suffix === "string" ? ` (${clean(suffix, 80)})` : ""}`;
 }
 

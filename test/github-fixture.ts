@@ -143,6 +143,10 @@ export function check(n: number, verdict: string, at: number) {
   return { __typename: "CheckRun", id: `check-${n}`, name: `job-${n}`, status: "COMPLETED", conclusion: verdict,
     completedAt: iso(at), detailsUrl: `https://github.com/acme/demo/actions/runs/${n}`, checkSuite: { app: { slug: "actions" } } };
 }
+export function pendingCheck(n: number, at: number) {
+  return { __typename: "CheckRun", id: `check-${n}`, name: `job-${n}`, status: "IN_PROGRESS", conclusion: null,
+    startedAt: iso(at), completedAt: null, detailsUrl: `https://github.com/acme/demo/actions/runs/${n}`, checkSuite: { app: { slug: "actions" } } };
+}
 export function legacy(n: number, state: string, at: number) {
   return { __typename: "StatusContext", id: `status-${n}`, context: `legacy-${n}`, state, createdAt: iso(at) };
 }
