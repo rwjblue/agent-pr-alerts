@@ -5,6 +5,35 @@ tarball is published there. Some bundle versions never appear on npm.
 
 ## [Unreleased]
 
+### Added
+
+- Bind a Pi chat to a stable logical consumer (`project:<slug>` via
+  `PI_PROJECT_SLUG`, `AGENT_PR_ALERTS_CONSUMER`, `/agent-pr-alerts consumer`,
+  or the runtime bridge) so PR watches survive session rotation. If you switch
+  inboxes in a running chat, explicit `/agent-pr-alerts` commands use the new
+  inbox. Close and reopen the chat before using alert tools or automatic wakes.
+  ([#43](https://github.com/rwjblue/agent-pr-alerts/pull/43))
+- Page through unread deliveries without acknowledging older ones with
+  `agent_pr_inbox({after_delivery_id: …})` and an up-to-date CLI. Use
+  `agent_pr_ack` (`all` / `delivery_ids`) and `agent_pr_unwatch` in Pi.
+  See unread-ID hints when a delivery is missing and confirmed IDs if batch
+  acknowledgement stops partway through. Pi also suppresses verified echoes
+  from your own `gh pr comment`, respects unwatch while auto-watch is still
+  registering, and coordinates idle wakes through
+  `Symbol.for("pi.idle-wake.v1")`. ([#43](https://github.com/rwjblue/agent-pr-alerts/pull/43))
+- Let an idle Pi chat announce new feedback when other chats share its inbox
+  but are busy or only have backlog. Pi checks that context filters did not
+  remove the wake notice before marking it announced. Wakes resume after
+  queued messages are delivered or a fresh prompt starts after unresolved input.
+  If a wake cannot be confirmed, read the feedback in the inbox; Pi won't
+  automatically retry it, but can still wake for newer feedback. If an upgrade
+  changes the CLI profile, reopen the chat before using tools or automatic wakes.
+  With an up-to-date CLI, Pi checks the profile without requesting daemon diagnostics.
+  Pi follows the CLI's state path through symlinks and keeps wake checkpoints
+  across ordinary database writes. If that path is redirected to a different
+  directory, reopen the chat before using alert tools or automatic wakes.
+  ([#43](https://github.com/rwjblue/agent-pr-alerts/pull/43))
+
 ## [0.2.0] - 2026-12-08
 
 ### Changed

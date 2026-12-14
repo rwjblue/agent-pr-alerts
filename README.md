@@ -66,7 +66,9 @@ With the extension installed and a CLI that supports `events snapshot`,
 fresh alerts wake the same idle chat. There's no separate wake switch. Pi
 can continue a task such as fixing failing CI if you already asked it to.
 The first scan sets a baseline and reopening a chat doesn't start a turn for
-backlog. A new chat or fork has a separate inbox.
+backlog. New chats and forks get separate inboxes by default. Select the same
+consumer with `/agent-pr-alerts consumer ID` (or set `PI_PROJECT_SLUG` for a
+project-scoped inbox) to share watches and unread deliveries across chats.
 
 To watch an already-merged PR's landing commit from Pi, use
 `/agent-pr-alerts watch https://github.com/OWNER/REPO/pull/42 --merge-commit`.
@@ -324,7 +326,9 @@ agent-pr-alerts watch remove 'OWNER/REPO#42' --consumer trial
   or follow merge-queue checks. Conflict alerts depend on GitHub recomputing
   mergeability, including after changes to the base branch. Comment edits, deletions,
   and activity that disappears between scans aren't tracked. Use `doctor --json`
-  to inspect target coverage, delays, and API usage.
+  to inspect target coverage, delays, and API usage, or
+  `doctor --json --state-dir-only` to resolve the profile path without contacting
+  the service.
 
 </details>
 
