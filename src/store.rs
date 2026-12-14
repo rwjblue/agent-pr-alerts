@@ -598,7 +598,8 @@ impl Store {
                 };
                 let needs_detail = job.target.is_pull()
                     || job.poll.timeline.is_some()
-                    || job.poll.base_error.is_some();
+                    || job.poll.base_error.is_some()
+                    || !job.poll.pending_reaction_subjects.is_empty();
                 if needs_detail && ts >= start && !finish_sweep {
                     start_final_sweep = true;
                     tx.execute(
@@ -734,7 +735,10 @@ mod tests {
         let store = Store::open(&path).unwrap();
         let listed = &store.list("pi:a", true).unwrap()[0];
         assert_eq!(listed.id, first.id);
-        assert_eq!(listed.groups, [Group::Comments, Group::State]);
+        assert_eq!(
+            listed.groups,
+            [Group::Comments, Group::State, Group::Reactions]
+        );
         let saved: String = store
             .0
             .query_row(

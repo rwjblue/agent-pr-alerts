@@ -244,8 +244,8 @@ A watch gets all supported alerts for what GitHub resolves the target to:
 
 | Target | Event groups |
 | --- | --- |
-| Pull request | `comments` (conversation and inline), `reviews`, `ci`, `state`, `conflicts` |
-| Issue | `comments`, `state` (close and reopen) |
+| Pull request | `comments` (conversation and inline), `reviews`, `ci`, `state`, `conflicts`, `reactions` (PR body and last 10 conversation comments) |
+| Issue | `comments`, `state` (close and reopen), `reactions` (issue body and last 10 conversation comments) |
 | Exact commit or a merged PR's landing commit | `ci` (failures, recoveries, and all-checks-passed rollups on that SHA) |
 
 For a narrower watch, specify only the groups you want. For example, to get

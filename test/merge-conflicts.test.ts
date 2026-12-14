@@ -41,7 +41,7 @@ test("conflict episodes survive inconclusive results and restarts, and can recur
     await f.add(1, consumer, "--until", "expiry", ...args);
   }
   await f.add(2, "issue");
-  await assert.rejects(f.add(2, "invalid", "--events", "conflicts"), /conflicts; allowed groups: comments, state/);
+  await assert.rejects(f.add(2, "invalid", "--events", "conflicts"), /conflicts; allowed groups: comments, state, reactions/);
   await assert.rejects(f.cli("watch", "add", `acme/demo@${"a".repeat(40)}`, "--events", "conflicts"), /only support --events ci/);
   async function coverage(at?: number) {
     const matches = (row: Awaited<ReturnType<typeof f.status>>) =>

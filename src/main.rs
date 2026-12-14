@@ -320,29 +320,66 @@ fn watch_line(w: &Watch) -> String {
     s
 }
 
+fn reaction_emoji(content: &str) -> &str {
+    match content {
+        "THUMBS_UP" => "👍",
+        "THUMBS_DOWN" => "👎",
+        "LAUGH" => "😄",
+        "HOORAY" => "🎉",
+        "CONFUSED" => "😕",
+        "HEART" => "❤️",
+        "ROCKET" => "🚀",
+        "EYES" => "👀",
+        other => other,
+    }
+}
+
 fn event_line(e: &Delivery) -> String {
-    let hint = e.details["name"]
-        .as_str()
-        .or_else(|| e.details["verdict"].as_str())
-        .or_else(|| e.details["path"].as_str())
-        .or_else(|| e.details["author"].as_str())
-        .map(safe)
-        .or_else(|| {
-            if e.kind == model::EventKind::ChecksPassed
-                && let (Some(passed), Some(total)) = (
-                    e.details["passed_count"].as_u64(),
-                    e.details["check_count"].as_u64(),
-                )
-            {
-                Some(if passed == total {
-                    format!("{passed} passed")
+    let hint = if e.kind == model::EventKind::ReactionAdded {
+        let emoji = e.details["content"]
+            .as_str()
+            .map(reaction_emoji)
+            .map(safe)
+            .unwrap_or_else(|| "reaction".into());
+        let who = e.details["author"].as_str().map(safe);
+        let where_on = match e.details["subject_kind"].as_str() {
+            Some("pull_request") => Some("PR"),
+            Some("issue") => Some("issue"),
+            Some("comment") => Some("comment"),
+            _ => None,
+        };
+        let mut text = emoji;
+        if let Some(author) = who {
+            text.push_str(&format!(" by {author}"));
+        }
+        if let Some(place) = where_on {
+            text.push_str(&format!(" on {place}"));
+        }
+        Some(text)
+    } else {
+        e.details["name"]
+            .as_str()
+            .or_else(|| e.details["verdict"].as_str())
+            .or_else(|| e.details["path"].as_str())
+            .or_else(|| e.details["author"].as_str())
+            .map(safe)
+            .or_else(|| {
+                if e.kind == model::EventKind::ChecksPassed
+                    && let (Some(passed), Some(total)) = (
+                        e.details["passed_count"].as_u64(),
+                        e.details["check_count"].as_u64(),
+                    )
+                {
+                    Some(if passed == total {
+                        format!("{passed} passed")
+                    } else {
+                        format!("{passed}/{total} passed")
+                    })
                 } else {
-                    format!("{passed}/{total} passed")
-                })
-            } else {
-                None
-            }
-        });
+                    None
+                }
+            })
+    };
     format!(
         "#{} {} — {}{}",
         e.id,
@@ -627,7 +664,10 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                 } else {
                     let entry: Delivery = serde_json::from_value(v["delivery"].clone())?;
                     text(&event_line(&entry))?;
-                    if let Some(url) = entry.details["url"].as_str() {
+                    if let Some(url) = entry.details["url"]
+                        .as_str()
+                        .or_else(|| entry.details["subject_url"].as_str())
+                    {
                         text(&safe(url))?;
                     }
                     if let Some(body) = v["body"].as_str() {
