@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFile, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
+import { rmSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
@@ -10,6 +11,65 @@ import { promisify } from "node:util";
 const exec = promisify(execFile);
 export const cliPath = process.env.AGENT_PR_ALERTS_TEST_BIN ?? resolve(process.env.CARGO_TARGET_DIR ?? "target", "debug", "agent-pr-alerts");
 export const epoch = 1_800_000_000;
+
+const activeFixtureCleanups = new Set<() => void>();
+let signalHandlersInstalled = false;
+
+function runEmergencyFixtureCleanup() {
+  for (const cleanup of [...activeFixtureCleanups]) {
+    activeFixtureCleanups.delete(cleanup);
+    try { cleanup(); } catch { /* Best-effort teardown during interruption. */ }
+  }
+}
+
+function installSignalCleanupHandlers() {
+  if (signalHandlersInstalled) return;
+  signalHandlersInstalled = true;
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.on(signal, () => {
+      runEmergencyFixtureCleanup();
+      process.removeAllListeners(signal);
+      process.kill(process.pid, signal);
+    });
+  }
+  process.on("exit", () => {
+    runEmergencyFixtureCleanup();
+  });
+}
+
+export function registerActiveDaemonCleanup(cleanupSync: () => void): () => void {
+  installSignalCleanupHandlers();
+  activeFixtureCleanups.add(cleanupSync);
+  return () => { activeFixtureCleanups.delete(cleanupSync); };
+}
+
+export function forceKillPid(pid: number | undefined, signal: NodeJS.Signals = "SIGKILL") {
+  if (!pid || !Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return;
+  try { process.kill(pid, signal); } catch { /* Already exited. */ }
+}
+
+function killChildOrGroup(child: ChildProcess, signal: NodeJS.Signals = "SIGTERM") {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (child.pid && child.pid > 0) {
+    try { process.kill(-child.pid, signal); return; } catch { /* Not a process group leader; fall back to child.kill. */ }
+  }
+  try { child.kill(signal); } catch { /* Already exited. */ }
+}
+
+export function stopDaemonSync(binary: string, env: NodeJS.ProcessEnv, fallbackPid?: number) {
+  let observedPid = fallbackPid;
+  try {
+    const out = execFileSync(binary, ["doctor", "--json"], { env, timeout: 1_000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    const row = JSON.parse(out) as { running?: boolean; pid?: number };
+    if (row.running && typeof row.pid === "number") observedPid = row.pid;
+    if (!row.running) return;
+  } catch { /* Proceed to stop/kill fallback. */ }
+  try {
+    execFileSync(binary, ["service", "stop", "--json"], { env, timeout: 1_500, stdio: "ignore" });
+    return;
+  } catch { /* Fall through to direct kill if graceful stop failed or timed out. */ }
+  forceKillPid(observedPid, "SIGKILL");
+}
 export const iso = (at: number) => new Date(at * 1_000).toISOString();
 type Node = Record<string, unknown>;
 type Target = {
@@ -128,7 +188,10 @@ export async function fixture(t: FixtureContext, { binary = cliPath, baseEnv = p
   let throttle = false;
   let restNotModified = 0;
   const beforeStop: Array<() => void | Promise<void>> = [];
+  const beforeStopSync: Array<() => void> = [];
   const children: Array<() => Promise<void>> = [];
+  const trackedChildren = new Set<ChildProcess>();
+  let lastObservedPid: number | undefined;
   const server = createServer((request, response) => {
     void handle(request, response).catch(err => {
       t.diagnostic(String(err));
@@ -224,6 +287,7 @@ export async function fixture(t: FixtureContext, { binary = cliPath, baseEnv = p
     await mkdir(gate);
     const release = () => writeFile(join(gate, "release"), "");
     beforeStop.push(release);
+    beforeStopSync.push(() => { try { writeFileSync(join(gate, "release"), ""); } catch { /* Best-effort gate release. */ } });
     return {
       env: { AGENT_PR_ALERTS_TEST_STARTUP_GATE: gate }, release,
       entered: () => eventually(() => readFile(join(gate, "entered"), "utf8").catch(error => {
@@ -235,20 +299,29 @@ export async function fixture(t: FixtureContext, { binary = cliPath, baseEnv = p
 
   function trackChild<T extends ChildProcess>(child: T) {
     let closed = false;
+    trackedChildren.add(child);
     child.on("error", error => t.diagnostic(String(error)));
-    child.once("close", () => { closed = true; });
+    child.once("close", () => { closed = true; trackedChildren.delete(child); });
     children.push(async () => {
       if (closed) return;
-      child.kill();
+      killChildOrGroup(child, "SIGTERM");
       try {
         await eventually(() => closed, Boolean, { condition: `child ${child.pid} to close`, timeout: 1_500 });
       } catch {
-        child.kill("SIGKILL");
+        killChildOrGroup(child, "SIGKILL");
         await eventually(() => closed, Boolean, { condition: `child ${child.pid} to be reaped`, timeout: 1_500 });
       }
     });
     return child;
   }
+
+  const unregisterCleanup = registerActiveDaemonCleanup(() => {
+    for (const release of beforeStopSync) release();
+    for (const child of trackedChildren) killChildOrGroup(child, "SIGKILL");
+    stopDaemonSync(binary, env, lastObservedPid);
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* Best-effort temp cleanup. */ }
+    try { server.closeAllConnections(); server.close(); } catch { /* Best-effort server close. */ }
+  });
 
   t.after(async () => {
     try {
@@ -260,6 +333,7 @@ export async function fixture(t: FixtureContext, { binary = cliPath, baseEnv = p
       await eventually(async remaining => {
         const end = performance.now() + remaining;
         const row = await stoppingStatus(remaining);
+        if (row?.running && typeof row.pid === "number") lastObservedPid = row.pid;
         const left = Math.ceil(end - performance.now());
         if (!row || left <= 0 || (row.running && stopAcknowledged)) return false;
         try {
@@ -275,8 +349,11 @@ export async function fixture(t: FixtureContext, { binary = cliPath, baseEnv = p
       for (const result of reaped) if (result.status === "rejected") throw result.reason;
       await rm(dir, { recursive: true, force: true });
     } catch (error) {
+      for (const child of trackedChildren) killChildOrGroup(child, "SIGKILL");
+      stopDaemonSync(binary, env, lastObservedPid);
       throw new Error(`Fixture cleanup did not confirm shutdown; preserved ${dir}\nStartup log: ${await startupLog()}`, { cause: error });
     } finally {
+      unregisterCleanup();
       server.closeAllConnections();
       await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
     }
