@@ -72,11 +72,14 @@ export function stopDaemonSync(binary: string, env: NodeJS.ProcessEnv, fallbackP
 }
 export const iso = (at: number) => new Date(at * 1_000).toISOString();
 type Node = Record<string, unknown>;
+type ReactionNode = { id: string; content: string; createdAt: string; user: { login: string } | null };
 type Target = {
   number: number; kind: "PullRequest" | "Issue"; id: string; state: string; head: string;
   timeline: Node[]; checks: Node[]; reviews: Node[]; inline: Node[]; closedAt?: string; mergedAt?: string;
   mergeSha?: string; testMergeSha?: string; baseTip?: string; headRepo?: string;
   mergeable?: string | null;
+  reactions: ReactionNode[];
+  commentReactions: Map<string, ReactionNode[]>;
 };
 type Commit = { sha: string; checks: Node[] | null };
 
@@ -135,6 +138,16 @@ function contexts(target: { checks: Node[] }, after = 0, size = 25) {
     statusContextCountsByState: counts("StatusContext", "state") };
 }
 
+const REACTION_CONTENTS = ["THUMBS_UP", "THUMBS_DOWN", "LAUGH", "HOORAY", "CONFUSED", "HEART", "ROCKET", "EYES"] as const;
+function reactionGroups(reactions: ReactionNode[]) {
+  const counts = new Map<string, number>();
+  for (const item of reactions) counts.set(item.content, (counts.get(item.content) ?? 0) + 1);
+  return REACTION_CONTENTS.map(content => ({ content, reactors: { totalCount: counts.get(content) ?? 0 } }));
+}
+
+export function reaction(id: string, content: string, at: number, login = "octocat"): ReactionNode {
+  return { id, content, createdAt: iso(at), user: { login } };
+}
 export function comment(n: number, at: number) {
   return { __typename: "IssueComment", id: `comment-${n}`, createdAt: iso(at),
     url: `https://github.com/acme/demo/issues/${n}#issuecomment-1`, author: { login: "octocat" } };
@@ -367,6 +380,7 @@ export async function fixture(t: FixtureContext, { binary = cliPath, baseEnv = p
     if (!targets.has(number)) targets.set(number, {
       number, kind: number % 2 === 1 ? "PullRequest" : "Issue", id: `target-${number}`,
       state: "OPEN", head: `head-${number}`, timeline: [], checks: [], reviews: [], inline: [],
+      reactions: [], commentReactions: new Map(),
     });
     return targets.get(number)!;
   }
@@ -469,6 +483,18 @@ export async function fixture(t: FixtureContext, { binary = cliPath, baseEnv = p
           if (badTimeline.has(id)) errors.push({ path: ["nodes", i, "timelineItems"], type: "INTERNAL", message: "timeline unavailable" });
           if (requestsMergeability && badMergeability.has(id)) errors.push({ path: ["nodes", i, "mergeable"], type: "INTERNAL", message: "mergeability unavailable" });
           return { id, __typename: item.kind, state: item.state, closedAt: item.closedAt, mergedAt: item.mergedAt,
+            reactionGroups: reactionGroups(item.reactions),
+            comments: {
+              nodes: item.timeline
+                .filter(node => node.__typename === "IssueComment")
+                .slice(-10)
+                .map(node => ({
+                  id: node.id,
+                  url: node.url,
+                  createdAt: node.createdAt,
+                  reactionGroups: reactionGroups(item.commentReactions.get(String(node.id)) ?? []),
+                })),
+            },
             timelineItems: badTimeline.has(id) ? null : connection(timeline, Number(v.after ?? 0), 20),
             ...(item.kind === "PullRequest" && {
               mergeable: requestsMergeability ? item.mergeable : undefined, headRefOid: item.head, commits: { nodes: [{ commit: {
@@ -478,6 +504,21 @@ export async function fixture(t: FixtureContext, { binary = cliPath, baseEnv = p
           };
         });
         return data({ nodes: result }, errors);
+      }
+      case "Reactions": {
+        const nodes = ids.map(id => {
+          for (const item of targets.values()) {
+            if (item.id === id) {
+              return { __typename: item.kind, id, reactions: { nodes: item.reactions.slice(-20) } };
+            }
+            const found = item.timeline.find(node => node.__typename === "IssueComment" && node.id === id);
+            if (found) {
+              return { __typename: "IssueComment", id, reactions: { nodes: (item.commentReactions.get(id) ?? []).slice(-20) } };
+            }
+          }
+          return null;
+        });
+        return data({ nodes });
       }
       case "CheckPages": {
         const errors: object[] = [];

@@ -58,8 +58,8 @@ Watches receive these event groups by default:
 
 | Resolved target | Event groups |
 | --- | --- |
-| Pull request | `comments`, `reviews`, `ci`, `state`, `conflicts` |
-| Issue | `comments`, `state` |
+| Pull request | `comments`, `reviews`, `ci`, `state`, `conflicts`, `reactions` |
+| Issue | `comments`, `state`, `reactions` |
 | Exact commit or landing commit | `ci` |
 
 For PR CI only, use `events: ["ci"]` with `agent_pr_watch`, or `--events ci`

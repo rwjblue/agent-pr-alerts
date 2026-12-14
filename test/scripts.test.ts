@@ -127,7 +127,7 @@ test("script watches launch only for their effective event filter", timed, async
   }
   const add = (script: string, ...args: string[]) => f.json<{ id: number; groups: string[] }>("watch", "add", watchTarget, "--script", script, ...args);
   const defaults = await add(broad);
-  assert.deepEqual(defaults.groups, ["comments", "reviews", "ci", "state", "conflicts"]);
+  assert.deepEqual(defaults.groups, ["comments", "reviews", "ci", "state", "conflicts", "reactions"]);
   assert.equal((await add(broad, "--events", "all")).id, defaults.id);
   const first = await add(narrow, "--events", "all");
   const filteredWatch = await add(narrow, "--events", "ci");

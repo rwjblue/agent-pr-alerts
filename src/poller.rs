@@ -1,5 +1,5 @@
 use crate::{
-    github::{Base, CheckPage},
+    github::{Base, CheckPage, ReactionSnapshot},
     model::*,
     service::App,
 };
@@ -13,6 +13,7 @@ use std::{
 
 const ERROR_RETRY: i64 = 60;
 const HEAVY_SWEEP: i64 = 180;
+const MAX_PENDING_REACTIONS: usize = 64;
 
 pub(crate) async fn run(app: Arc<App>) -> Result<()> {
     let mut pruned_at = 0;
@@ -85,6 +86,16 @@ pub(crate) async fn run(app: Arc<App>) -> Result<()> {
             .min_by_key(|j| (!j.finalizing, j.poll.next_hydrate))
         {
             hydrate(&app, job.clone()).await?;
+            jobs = app.store()?.jobs(now())?;
+        }
+        if let Some(job) = jobs
+            .iter()
+            .filter(|j| {
+                !j.poll.pending_reaction_subjects.is_empty() && j.poll.next_hydrate <= now()
+            })
+            .min_by_key(|j| (!j.finalizing, j.poll.next_hydrate))
+        {
+            hydrate_reactions(&app, job.clone()).await?;
             jobs = app.store()?.jobs(now())?;
         }
         // Interleave detail sweeps so a busy conversation can't starve inline review coverage.
@@ -301,6 +312,94 @@ async fn hydrate(app: &App, mut job: Job) -> Result<()> {
     app.save(&job, facts, None, false, at)
 }
 
+async fn hydrate_reactions(app: &App, mut job: Job) -> Result<()> {
+    let batch = job
+        .poll
+        .pending_reaction_subjects
+        .iter()
+        .take(12)
+        .map(|(id, subject)| (id.clone(), subject.clone()))
+        .collect::<Vec<_>>();
+    let result = {
+        let mut github = app.github.lock().await;
+        match app.authenticate(&mut github).await {
+            Ok(()) => github.reactions(&batch, job.registered_at).await,
+            Err(err) => Err(err),
+        }
+    };
+    let at = now();
+    let mut facts = Vec::new();
+    match result {
+        Ok(subjects) => {
+            job.poll.hydrate_error = None;
+            for ((id, _), result) in batch.into_iter().zip(subjects) {
+                match result {
+                    Ok(reactions) => {
+                        job.poll.pending_reaction_subjects.remove(&id);
+                        facts.extend(reactions);
+                    }
+                    Err(error) => job.poll.hydrate_error = Some(error.to_string()),
+                }
+            }
+        }
+        Err(error) => job.poll.hydrate_error = Some(error.to_string()),
+    }
+    if has_recent_new_fact(app, &job, &facts, at)? {
+        job.poll.last_change = at;
+    }
+    job.poll.next_hydrate = if job.poll.hydrate_error.is_some() {
+        at + if job.finalizing { 15 } else { ERROR_RETRY }
+    } else {
+        at
+    };
+    let finish_issue = job.finalizing
+        && matches!(job.target.kind, TargetKind::Issue { .. })
+        && job.poll.timeline.is_none()
+        && job.poll.base_error.is_none()
+        && job.poll.pending_reaction_subjects.is_empty();
+    app.save(&job, facts, None, finish_issue, at)
+}
+
+fn apply_reaction_snapshots(
+    poll: &mut PollState,
+    snapshots: Vec<ReactionSnapshot>,
+    registered_at: i64,
+) {
+    let mut seen = HashSet::with_capacity(snapshots.len());
+    for snapshot in snapshots {
+        seen.insert(snapshot.subject_id.clone());
+        let increased = match poll.reaction_counts.get(&snapshot.subject_id) {
+            Some(previous) => snapshot
+                .counts
+                .iter()
+                .any(|(content, &count)| count > previous.get(content).copied().unwrap_or(0)),
+            None => {
+                snapshot.subject_kind == ReactionSubjectKind::Comment
+                    && snapshot.created_at.is_some_and(|t| t >= registered_at)
+                    && !snapshot.counts.is_empty()
+            }
+        };
+        if increased
+            && (poll
+                .pending_reaction_subjects
+                .contains_key(&snapshot.subject_id)
+                || poll.pending_reaction_subjects.len() < MAX_PENDING_REACTIONS)
+        {
+            poll.pending_reaction_subjects.insert(
+                snapshot.subject_id.clone(),
+                ReactionSubject {
+                    kind: snapshot.subject_kind,
+                    url: snapshot.subject_url,
+                },
+            );
+        }
+        poll.reaction_counts
+            .insert(snapshot.subject_id, snapshot.counts);
+    }
+    poll.reaction_counts
+        .retain(|id, _| seen.contains(id) || poll.pending_reaction_subjects.contains_key(id));
+}
+
 fn has_recent_new_fact(app: &App, job: &Job, facts: &[Fact], at: i64) -> Result<bool> {
     let db = app.store()?;
     for fact in facts {
@@ -343,6 +442,9 @@ fn apply_base(app: &App, job: &mut Job, base: Base) -> Result<()> {
     };
     let poll = &mut job.poll;
     poll.pending_reviews.extend(load_reviews);
+    if let Some(snapshots) = base.reactions {
+        apply_reaction_snapshots(poll, snapshots, job.registered_at);
+    }
     let previous_head = poll.head.clone();
     let head_changed = previous_head != base.head;
     if head_changed {
@@ -454,7 +556,8 @@ fn apply_base(app: &App, job: &mut Job, base: Base) -> Result<()> {
         job.finalizing
             && matches!(job.target.kind, TargetKind::Issue { .. })
             && job.poll.timeline.is_none()
-            && job.poll.base_error.is_none(),
+            && job.poll.base_error.is_none()
+            && job.poll.pending_reaction_subjects.is_empty(),
         at,
     )
 }
@@ -725,6 +828,7 @@ async fn sweep(app: &App, mut job: Job) -> Result<()> {
     // Keep a draining consumer attached until any recovered review is hydrated.
     let complete = error.is_none()
         && job.poll.pending_reviews.is_empty()
+        && job.poll.pending_reaction_subjects.is_empty()
         && job.poll.check_scan.is_none()
         && job.poll.timeline.is_none()
         && job.poll.base_error.is_none();
@@ -943,5 +1047,111 @@ mod tests {
         );
         assert_eq!(after_empty.len(), 1);
         assert_eq!(after_empty[0].kind, EventKind::ChecksPassed);
+    }
+
+    #[test]
+    fn reaction_snapshots_baseline_without_hydration_and_queue_only_on_increase_or_new_comment() {
+        let mut poll = PollState::fresh(1_000);
+        let snap = |id: &str,
+                    kind: ReactionSubjectKind,
+                    created_at: Option<i64>,
+                    pairs: &[(&str, u64)]| {
+            ReactionSnapshot {
+                subject_id: id.into(),
+                subject_kind: kind,
+                subject_url: format!("https://github.com/acme/demo/pull/1#{id}"),
+                created_at,
+                counts: pairs.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect(),
+            }
+        };
+
+        // First observation of PR and pre-existing comment records baseline without hydrating.
+        apply_reaction_snapshots(
+            &mut poll,
+            vec![
+                snap(
+                    "pr-1",
+                    ReactionSubjectKind::PullRequest,
+                    None,
+                    &[("THUMBS_UP", 2)],
+                ),
+                snap(
+                    "c-old",
+                    ReactionSubjectKind::Comment,
+                    Some(900),
+                    &[("EYES", 1)],
+                ),
+            ],
+            1_000,
+        );
+        assert!(poll.pending_reaction_subjects.is_empty());
+
+        // Steady-state poll with identical counts queues nothing.
+        apply_reaction_snapshots(
+            &mut poll,
+            vec![
+                snap(
+                    "pr-1",
+                    ReactionSubjectKind::PullRequest,
+                    None,
+                    &[("THUMBS_UP", 2)],
+                ),
+                snap(
+                    "c-old",
+                    ReactionSubjectKind::Comment,
+                    Some(900),
+                    &[("EYES", 1)],
+                ),
+            ],
+            1_000,
+        );
+        assert!(poll.pending_reaction_subjects.is_empty());
+
+        // Newly created comment (>= registered_at) with an immediate reaction hydrates on first sight,
+        // and count increase on PR also queues hydration.
+        apply_reaction_snapshots(
+            &mut poll,
+            vec![
+                snap(
+                    "pr-1",
+                    ReactionSubjectKind::PullRequest,
+                    None,
+                    &[("THUMBS_UP", 3)],
+                ),
+                snap(
+                    "c-old",
+                    ReactionSubjectKind::Comment,
+                    Some(900),
+                    &[("EYES", 1)],
+                ),
+                snap(
+                    "c-new",
+                    ReactionSubjectKind::Comment,
+                    Some(1_005),
+                    &[("THUMBS_UP", 1)],
+                ),
+            ],
+            1_000,
+        );
+        assert!(poll.pending_reaction_subjects.contains_key("pr-1"));
+        assert!(poll.pending_reaction_subjects.contains_key("c-new"));
+        assert!(!poll.pending_reaction_subjects.contains_key("c-old"));
+
+        // Subjects that drop out of comments(last: 10) are pruned once not pending.
+        poll.pending_reaction_subjects.clear();
+        apply_reaction_snapshots(
+            &mut poll,
+            vec![snap(
+                "pr-1",
+                ReactionSubjectKind::PullRequest,
+                None,
+                &[("THUMBS_UP", 3)],
+            )],
+            1_000,
+        );
+        assert_eq!(
+            poll.reaction_counts.keys().collect::<Vec<_>>(),
+            vec!["pr-1"]
+        );
     }
 }

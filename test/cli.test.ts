@@ -6,7 +6,7 @@ import { createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
-import { check, cliPath, comment, epoch, eventually, fixture, iso, legacy, pendingCheck, waitForDoctor, type Delivery } from "./github-fixture.ts";
+import { check, cliPath, comment, epoch, eventually, fixture, iso, legacy, pendingCheck, reaction, waitForDoctor, type Delivery } from "./github-fixture.ts";
 
 function follower(env: NodeJS.ProcessEnv, consumer: string) {
   const child = spawn(cliPath, ["events", "follow", "--consumer", consumer], { env, stdio: ["ignore", "pipe", "pipe"] });
@@ -77,8 +77,8 @@ test("explicit event filters update an active watch without restarting it or rep
   const f = await fixture(t);
   const pr = "https://github.com/acme/demo/pull/1";
   const issue = "https://github.com/acme/demo/issues/2";
-  const prGroups = ["comments", "reviews", "ci", "state", "conflicts"];
-  const issueGroups = ["comments", "state"];
+  const prGroups = ["comments", "reviews", "ci", "state", "conflicts", "reactions"];
+  const issueGroups = ["comments", "state", "reactions"];
   type Watch = { id: number; groups: string[]; registered_at: number; expires_at: number; until: string; end_reason: string | null; target: { kind: string } };
   const add = (target: string, consumer: string, ...args: string[]) => f.json<Watch>("watch", "add", target, "--consumer", consumer, ...args);
   const list = (consumer: string, ...args: string[]) => f.json<Watch[]>("watch", "list", "--consumer", consumer, ...args);
@@ -87,8 +87,8 @@ test("explicit event filters update an active watch without restarting it or rep
     await assert.rejects(add(pr, "invalid", "--events", ...flags), /use --events all by itself/);
   }
   for (const target of [issue, "acme/demo#2"]) {
-    await assert.rejects(add(target, "invalid", "--events", "ci"), /issues\/2: ci; allowed groups: comments, state/);
-    await assert.rejects(add(target, "invalid", "--events", "comments,reviews"), /issues\/2: reviews; allowed groups: comments, state/);
+    await assert.rejects(add(target, "invalid", "--events", "ci"), /issues\/2: ci; allowed groups: comments, state, reactions/);
+    await assert.rejects(add(target, "invalid", "--events", "comments,reviews"), /issues\/2: reviews; allowed groups: comments, state, reactions/);
   }
   assert.deepEqual(await list("invalid"), []);
 
@@ -98,13 +98,13 @@ test("explicit event filters update an active watch without restarting it or rep
   const alias = await add("https://github.com/acme/demo/issues/1", "broad", "--events", "all");
   assert.equal(alias.id, broad.id, "the alias resolves to the same watch");
   assert.deepEqual(alias.groups, prGroups);
-  assert.match(await f.cli("watch", "list", "--consumer", "broad"), /events: comments, reviews, ci, state, conflicts/);
+  assert.match(await f.cli("watch", "list", "--consumer", "broad"), /events: comments, reviews, ci, state, conflicts, reactions/);
 
   const numberedIssue = await add("acme/demo#2", "issue");
   assert.equal(numberedIssue.target.kind, "issue");
   assert.deepEqual(numberedIssue.groups, issueGroups);
   assert.deepEqual((await add(issue, "issue", "--events", "all")).groups, issueGroups);
-  await assert.rejects(add(issue, "issue", "--events", "ci"), /allowed groups: comments, state/);
+  await assert.rejects(add(issue, "issue", "--events", "ci"), /allowed groups: comments, state, reactions/);
   assert.deepEqual((await list("issue"))[0].groups, issueGroups);
 
   const original = await add(pr, "ci", "--ttl", "30m");
@@ -612,4 +612,81 @@ test("checks_passed emits once on pending-to-green, skips historical green, and 
   assert.deepEqual(await f.inbox("historical"), [], "historical PR stays quiet across steady-state polls");
   assert.equal(f.requestLog.filter(row => row.at >= epoch && row.query !== "Poll" && row.query !== "Resolve" && row.query !== "Identity" && row.query !== "reviews" && row.query !== "comments").length, 0);
   void oldPrUrl;
+});
+
+test("reaction_added lazily hydrates PR body and recent comment reactions with zero steady-state hydration requests", timed, async t => {
+  const f = await fixture(t);
+  const prUrl = "https://github.com/acme/demo/pull/1";
+  const pr = f.target(1);
+  // Pre-existing reactions on PR body and an older comment before registration.
+  pr.reactions = [reaction("r-old-pr", "EYES", epoch - 120, "preexisting")];
+  const oldComment = comment(10, epoch - 120);
+  pr.timeline = [oldComment];
+  pr.commentReactions.set(oldComment.id, [reaction("r-old-c", "THUMBS_UP", epoch - 100, "preexisting")]);
+
+  await Promise.all([
+    f.add(1, "default"),
+    f.add(1, "no-reactions", "--events", "comments,reviews,ci,conflicts,state"),
+  ]);
+  const initial = await f.waitForPoll(prUrl, epoch);
+  assert.deepEqual(await f.inbox("default"), []);
+  assert.equal(f.requestLog.filter(row => row.query === "Reactions").length, 0, "baseline poll issues 0 reaction hydration requests");
+
+  // Steady-state poll with unchanged reaction counts issues 0 hydration requests.
+  let at = initial.next_poll_at;
+  await f.time(at);
+  const steady = await f.waitForPoll(prUrl, at);
+  assert.equal(f.requestLog.filter(row => row.query === "Reactions").length, 0, "steady-state poll issues 0 reaction hydration requests");
+  assert.deepEqual(await f.inbox("default"), []);
+
+  // Adding THUMBS_UP on PR body triggers lazy hydration and delivers reaction_added.
+  at = steady.next_poll_at;
+  pr.reactions.push(reaction("r-new-pr", "THUMBS_UP", at - 1, "chatgpt-codex-connector[bot]"));
+  await f.time(at);
+  const prEvents = await eventually(f.inboxProbe("default"), rows => rows.some(row => row.kind === "reaction_added"));
+  assert.equal(prEvents.length, 1);
+  assert.deepEqual(prEvents[0].details, {
+    subject_kind: "pull_request",
+    subject_id: pr.id,
+    subject_url: prUrl,
+    content: "THUMBS_UP",
+    author: "chatgpt-codex-connector[bot]",
+  });
+  assert.equal(f.requestLog.filter(row => row.query === "Reactions").length, 1);
+  assert.deepEqual(await f.inbox("no-reactions"), [], "explicit --events filter excluding reactions drops reaction_added");
+  assert.match(await f.cli("events", "inbox", "--consumer", "default"), /reaction added \(👍 by chatgpt-codex-connector\[bot\] on PR\)/);
+
+  // Adding a new comment + THUMBS_UP reaction on that comment hydrates and delivers reaction_added with subject_kind: "comment".
+  at = (await f.waitForPoll(prUrl, at)).next_poll_at;
+  const triggerComment = {
+    __typename: "IssueComment",
+    id: "comment-codex",
+    createdAt: iso(at - 3),
+    url: `${prUrl}#issuecomment-999`,
+    author: { login: "rwjblue" },
+  };
+  pr.timeline.push(triggerComment);
+  pr.commentReactions.set(triggerComment.id, [reaction("r-new-c", "THUMBS_UP", at - 1, "chatgpt-codex-connector[bot]")]);
+  await f.time(at);
+  const afterComment = await eventually(
+    f.inboxProbe("default"),
+    rows => rows.filter(row => row.kind === "reaction_added").length === 2,
+  );
+  const commentReaction = afterComment.find(row => row.kind === "reaction_added" && row.details.subject_kind === "comment")!;
+  assert.deepEqual(commentReaction.details, {
+    subject_kind: "comment",
+    subject_id: "comment-codex",
+    subject_url: `${prUrl}#issuecomment-999`,
+    content: "THUMBS_UP",
+    author: "chatgpt-codex-connector[bot]",
+  });
+  assert.equal((await f.inbox("no-reactions")).map(row => row.kind).join(","), "comment_created");
+
+  // Another steady-state poll issues 0 additional hydration requests and never replays pre-existing reactions.
+  const hydrationsBefore = f.requestLog.filter(row => row.query === "Reactions").length;
+  at = (await f.waitForPoll(prUrl, at)).next_poll_at;
+  await f.time(at);
+  await f.waitForPoll(prUrl, at);
+  assert.equal(f.requestLog.filter(row => row.query === "Reactions").length, hydrationsBefore);
+  assert.equal((await f.inbox("default")).filter(row => row.kind === "reaction_added").length, 2);
 });

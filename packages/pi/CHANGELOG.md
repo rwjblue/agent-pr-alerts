@@ -7,6 +7,10 @@ tarball is published there. Some bundle versions never appear on npm.
 
 ### Added
 
+- Wake an idle Pi chat, filter with the `reactions` event group, and see emoji,
+  author, and subject summaries in `/agent-pr-alerts inbox` when an up-to-date
+  CLI delivers `reaction_added` alerts for PR/issue bodies or recent comments.
+  ([#54](https://github.com/rwjblue/agent-pr-alerts/pull/54))
 - Wake an idle Pi chat and show a concise summary in `/agent-pr-alerts inbox`
   when an up-to-date CLI emits a `checks_passed` rollup after all checks on a
   watched PR head or commit pass.

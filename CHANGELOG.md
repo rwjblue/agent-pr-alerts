@@ -7,6 +7,12 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Get `reaction_added` alerts in the new default-on `reactions` group when
+  reactions are added to a watched PR/issue body or its last 10 conversation
+  comments, using steady-state `reactionGroups` counts with lazy hydration on
+  count increases (zero extra steady-state requests). Exclude them with an
+  explicit `--events` filter such as `--events comments,reviews,ci,conflicts,state`.
+  ([#54](https://github.com/rwjblue/agent-pr-alerts/pull/54))
 - Get a single `checks_passed` alert in the default `ci` group when all checks
   on a watched PR head or commit finish green after being pending or failing (or
   when fast CI finishes after registration), without replaying already-green

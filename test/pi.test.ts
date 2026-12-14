@@ -13,7 +13,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import sourceExtension from "../packages/pi/index.ts";
 import { commentUrlKey, createdTarget, createdToolTarget, isCommitTarget, postedCommentKey } from "../packages/pi/recognize.ts";
 import { parseDelivery } from "../packages/pi/client.ts";
-import { check, comment, epoch, eventually, fixture, pendingCheck } from "./github-fixture.ts";
+import { check, comment, epoch, eventually, fixture, pendingCheck, reaction } from "./github-fixture.ts";
 
 const prUrl = "https://github.com/acme/demo/pull/1";
 const issueUrl = "https://github.com/acme/demo/issues/2";
@@ -457,7 +457,7 @@ test("Pi forwards explicit event filters and updates without falling back to a b
   t.after(() => { chat.emit("session_shutdown"); });
 
   const list = () => f.json<Array<{ id: number; groups: string[] }>>("watch", "list", "--consumer", "pi:filters");
-  await assert.rejects(chat.tool("agent_pr_watch", { target: issueUrl, events: ["ci"] }), /allowed groups: comments, state/);
+  await assert.rejects(chat.tool("agent_pr_watch", { target: issueUrl, events: ["ci"] }), /allowed groups: comments, state, reactions/);
   await chat.command(`watch ${prUrl} --events all,ci`);
   assert.match(chat.notices.at(-1) ?? "", /use --events all by itself/);
   assert.deepEqual(await list(), []);
@@ -467,16 +467,17 @@ test("Pi forwards explicit event filters and updates without falling back to a b
   assert.deepEqual(issue.groups, ["comments"]);
   const reset = await chat.tool("agent_pr_watch", { target: issueUrl, events: ["all"] });
   assert.equal(JSON.parse(reset.content[0].text).id, issue.id);
-  assert.deepEqual(JSON.parse(reset.content[0].text).groups, ["comments", "state"]);
+  const issueGroups = ["comments", "state", "reactions"];
+  assert.deepEqual(JSON.parse(reset.content[0].text).groups, issueGroups);
   await chat.command(`watch ${prUrl} --events ci`);
   const [pr] = await list();
   assert.match(chat.notices.at(-1) ?? "", /events: ci$/);
   await chat.command(`watch ${prUrl}`);
   assert.match(chat.notices.at(-1) ?? "", /events: ci$/);
   await chat.command(`watch ${prUrl} --events all`);
-  const groups = ["comments", "reviews", "ci", "state", "conflicts"];
-  assert.match(chat.notices.at(-1) ?? "", /events: comments, reviews, ci, state, conflicts$/);
-  assert.deepEqual(await list().then(rows => rows.map(row => [row.id, row.groups])), [[pr.id, groups], [issue.id, ["comments", "state"]]]);
+  const groups = ["comments", "reviews", "ci", "state", "conflicts", "reactions"];
+  assert.match(chat.notices.at(-1) ?? "", /events: comments, reviews, ci, state, conflicts, reactions$/);
+  assert.deepEqual(await list().then(rows => rows.map(row => [row.id, row.groups])), [[pr.id, groups], [issue.id, issueGroups]]);
   await chat.command("list");
   assert(chat.pickers.at(-1)?.items.some(item => item.endsWith(`events: ${groups.join(", ")}`)));
 });
@@ -3508,5 +3509,32 @@ test("pending-to-green checks_passed wakes an idle Pi chat and renders cleanly i
   assert.match(inboxText, /"kind":"checks_passed"/);
   await chat.command("inbox");
   assert.match(chat.confirmations.at(-1)!, /acme\/demo#1: all checks passed \(2 passed\)/);
+  assert.deepEqual(await f.inbox(consumer), []);
+});
+
+test("reaction_added wakes an idle Pi chat and renders emoji, author, and subject cleanly in inbox", { timeout: 35_000 }, async t => {
+  const f = await fixture(t);
+  accelerateWakePolls(t);
+  useFixtureEnv(t, f);
+  const id = "reaction-wake";
+  const consumer = `pi:${id}`;
+  const pr = f.target(1);
+  await f.add(1, consumer);
+  const ready = await f.waitForPoll(prUrl);
+  const chat = harness(f.dir, id);
+  chat.save();
+  chat.start();
+  f.beforeStop(() => { chat.emit("session_shutdown"); });
+  await eventually(() => chat.stats.has("agent-pr-alerts"), Boolean);
+  assert.equal(chat.turns.length, 0);
+
+  pr.reactions.push(reaction("r-pi-1", "THUMBS_UP", ready.next_poll_at - 1, "chatgpt-codex-connector[bot]"));
+  await f.time(ready.next_poll_at);
+  await eventually(() => chat.turns, rows => rows.length === 1);
+  assert.deepEqual(chat.turns[0].options, { triggerTurn: true, deliverAs: "followUp" });
+  const inboxText = (await chat.tool("agent_pr_inbox", {})).content[0].text;
+  assert.match(inboxText, /"kind":"reaction_added"/);
+  await chat.command("inbox");
+  assert.match(chat.confirmations.at(-1)!, /acme\/demo#1: reaction added \(👍 by chatgpt-codex-connector\[bot\] on PR\)/);
   assert.deepEqual(await f.inbox(consumer), []);
 });

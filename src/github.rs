@@ -4,7 +4,7 @@ use reqwest::{Client, RequestBuilder, StatusCode, header::HeaderMap};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     env,
     time::Duration,
 };
@@ -37,6 +37,15 @@ pub struct CheckPage {
     pub expected: u32,
 }
 
+#[derive(Clone, Debug)]
+pub struct ReactionSnapshot {
+    pub subject_id: String,
+    pub subject_kind: ReactionSubjectKind,
+    pub subject_url: String,
+    pub created_at: Option<i64>,
+    pub counts: BTreeMap<String, u64>,
+}
+
 pub struct Base {
     pub state: State,
     pub terminal_at: Option<i64>,
@@ -45,6 +54,7 @@ pub struct Base {
     pub merge_conflict: Option<bool>,
     pub facts: Vec<Fact>,
     pub reviews: Vec<String>,
+    pub reactions: Option<Vec<ReactionSnapshot>>,
     pub since: i64,
     pub started_at: i64,
     pub next: Option<String>,
@@ -641,10 +651,14 @@ impl Github {
                 __typename id
                 ... on Issue {
                     state closedAt
+                    reactionGroups { content reactors { totalCount } }
+                    comments(last:10) { nodes { id url createdAt reactionGroups { content reactors { totalCount } } } }
                     timelineItems(since:$since,after:$after,first:20,itemTypes:[ISSUE_COMMENT,CLOSED_EVENT,REOPENED_EVENT]) { ISSUE_FIELDS }
                 }
                 ... on PullRequest {
                     state closedAt mergedAt headRefOid mergeable
+                    reactionGroups { content reactors { totalCount } }
+                    comments(last:10) { nodes { id url createdAt reactionGroups { content reactors { totalCount } } } }
                     commits(last:1) { nodes { commit { id oid statusCheckRollup {
                         contexts(first:25) { CHECK_COUNTS pageInfo { hasNextPage endCursor } nodes { CHECK_FIELDS } }
                     } } } }
@@ -672,6 +686,7 @@ impl Github {
                 let mut timeline_error = None;
                 let mut ci_error = None;
                 let mut mergeability_failed = false;
+                let mut reactions_failed = false;
                 for err in reply
                     .errors
                     .iter()
@@ -682,10 +697,18 @@ impl Github {
                         Some("commits") => ci_error = Some(message),
                         Some("timelineItems") => timeline_error = Some(message),
                         Some("mergeable") => mergeability_failed = true,
+                        Some("reactionGroups") | Some("comments") => reactions_failed = true,
                         _ => bail!("GitHub GraphQL: {message}"),
                     }
                 }
-                let mut base = parse_base(node, since, started, timeline_error)?;
+                let mut base = parse_base(
+                    node,
+                    &job.target,
+                    since,
+                    started,
+                    timeline_error,
+                    reactions_failed,
+                )?;
                 if let Some(err) = ci_error {
                     base.ci = Err(anyhow!("check list incomplete: {err}"));
                 }
@@ -734,6 +757,39 @@ impl Github {
                 parse_checks(id, &node["statusCheckRollup"]["contexts"])
             })
             .collect())
+    }
+
+    pub async fn reactions(
+        &mut self,
+        subjects: &[(String, ReactionSubject)],
+        registered_at: i64,
+    ) -> Result<Vec<Result<Vec<Fact>>>> {
+        let query = r#"query Reactions($ids:[ID!]!) {
+            nodes(ids:$ids) {
+                __typename id
+                ... on Reactable {
+                    reactions(last:20) {
+                        nodes { id content createdAt user { login } }
+                    }
+                }
+            }
+            rateLimit { cost }
+        }"#;
+        let mut results = Vec::new();
+        for chunk in subjects.chunks(12) {
+            let ids: Vec<&str> = chunk.iter().map(|(id, _)| id.as_str()).collect();
+            let reply = self.gql(query, json!({"ids": ids})).await?;
+            for (i, (id, subject)) in chunk.iter().enumerate() {
+                results.push(parse_hydrated_reactions(
+                    &reply,
+                    i,
+                    id,
+                    subject,
+                    registered_at,
+                ));
+            }
+        }
+        Ok(results)
     }
 
     pub async fn review_comments(&mut self, ids: &[String]) -> Result<Vec<Result<Vec<Fact>>>> {
@@ -956,11 +1012,108 @@ fn inline(v: &Value) -> Result<Option<Fact>> {
     }))
 }
 
+fn parse_reaction_groups(value: &Value) -> Option<BTreeMap<String, u64>> {
+    let groups = value.as_array()?;
+    let mut counts = BTreeMap::new();
+    for group in groups {
+        let Some(content) = group["content"].as_str() else {
+            continue;
+        };
+        let count = group["reactors"]["totalCount"].as_u64().unwrap_or(0);
+        if count > 0 {
+            counts.insert(content.to_owned(), count);
+        }
+    }
+    Some(counts)
+}
+
+fn parse_reaction_snapshots(node: &Value, target: &Target) -> Option<Vec<ReactionSnapshot>> {
+    let subject_kind = match target.kind {
+        TargetKind::Pull { .. } => ReactionSubjectKind::PullRequest,
+        TargetKind::Issue { .. } => ReactionSubjectKind::Issue,
+        TargetKind::Commit { .. } => return None,
+    };
+    let root_counts = parse_reaction_groups(&node["reactionGroups"])?;
+    let mut snapshots = vec![ReactionSnapshot {
+        subject_id: target.id.clone(),
+        subject_kind,
+        subject_url: target.url(),
+        created_at: None,
+        counts: root_counts,
+    }];
+    if let Some(comments) = node["comments"]["nodes"].as_array() {
+        for comment in comments {
+            if comment.is_null() {
+                continue;
+            }
+            let (Some(id), Some(url), Some(counts)) = (
+                comment["id"].as_str(),
+                comment["url"].as_str(),
+                parse_reaction_groups(&comment["reactionGroups"]),
+            ) else {
+                continue;
+            };
+            snapshots.push(ReactionSnapshot {
+                subject_id: id.to_owned(),
+                subject_kind: ReactionSubjectKind::Comment,
+                subject_url: url.to_owned(),
+                created_at: time(&comment["createdAt"]),
+                counts,
+            });
+        }
+    }
+    Some(snapshots)
+}
+
+fn parse_hydrated_reactions(
+    reply: &Reply,
+    i: usize,
+    subject_id: &str,
+    subject: &ReactionSubject,
+    registered_at: i64,
+) -> Result<Vec<Fact>> {
+    let Some(node) = reply.maybe_deleted(i)? else {
+        return Ok(Vec::new());
+    };
+    ensure!(
+        node["id"].as_str() == Some(subject_id),
+        "GitHub returned wrong reaction subject"
+    );
+    let mut facts = Vec::new();
+    for entry in array(&node["reactions"], "nodes")? {
+        if entry.is_null() {
+            continue;
+        }
+        let id = string(entry, "id")?;
+        let content = string(entry, "content")?;
+        let created_at = time(&entry["createdAt"]).context("reaction has no creation time")?;
+        if created_at < registered_at {
+            continue;
+        }
+        facts.push(Fact {
+            key: format!("reaction:{id}"),
+            kind: EventKind::ReactionAdded,
+            source_at: Some(created_at),
+            node_id: None,
+            details: json!({
+                "subject_kind": subject.kind,
+                "subject_id": subject_id,
+                "subject_url": subject.url,
+                "content": content,
+                "author": entry["user"]["login"],
+            }),
+        });
+    }
+    Ok(facts)
+}
+
 fn parse_base(
     node: &Value,
+    target: &Target,
     since: i64,
     started_at: i64,
     timeline_error: Option<String>,
+    reactions_failed: bool,
 ) -> Result<Base> {
     let state = match node["state"].as_str() {
         Some("OPEN") => State::Open,
@@ -988,6 +1141,11 @@ fn parse_base(
         Ok(timeline) => (timeline, None),
         Err(err) => (TimelinePage::default(), Some(err.to_string())),
     };
+    let reactions = if reactions_failed {
+        None
+    } else {
+        parse_reaction_snapshots(node, target)
+    };
     let ci = (|| {
         let Some(head) = &head else { return Ok(None) };
         let commit = &node["commits"]["nodes"][0]["commit"];
@@ -1011,6 +1169,7 @@ fn parse_base(
         merge_conflict,
         facts: timeline.facts,
         reviews: timeline.reviews,
+        reactions,
         since,
         started_at,
         next: timeline.next,

@@ -250,8 +250,9 @@ impl TargetKind {
                 Group::Ci,
                 Group::State,
                 Group::Conflicts,
+                Group::Reactions,
             ],
-            Self::Issue { .. } => &[Group::Comments, Group::State],
+            Self::Issue { .. } => &[Group::Comments, Group::State, Group::Reactions],
             Self::Commit { .. } => &[Group::Ci],
         }
     }
@@ -350,6 +351,7 @@ pub enum Group {
     Ci,
     State,
     Conflicts,
+    Reactions,
 }
 
 pub fn group_names(groups: &[Group]) -> String {
@@ -373,6 +375,7 @@ pub enum EventKind {
     CheckRecovered,
     ChecksPassed,
     MergeConflictDetected,
+    ReactionAdded,
     HeadChanged,
     ReadyForReview,
     Closed,
@@ -387,6 +390,7 @@ impl EventKind {
             Self::ReviewSubmitted | Self::ReviewDismissed => Group::Reviews,
             Self::CheckFailed | Self::CheckRecovered | Self::ChecksPassed => Group::Ci,
             Self::MergeConflictDetected => Group::Conflicts,
+            Self::ReactionAdded => Group::Reactions,
             Self::HeadChanged
             | Self::ReadyForReview
             | Self::Closed
@@ -413,6 +417,7 @@ impl EventKind {
             Self::CheckRecovered => "check recovered",
             Self::ChecksPassed => "all checks passed",
             Self::MergeConflictDetected => "merge conflict detected",
+            Self::ReactionAdded => "reaction added",
             Self::HeadChanged => "head changed",
             Self::ReadyForReview => "ready for review",
             Self::Closed => "closed",
@@ -522,6 +527,20 @@ pub struct CheckScan {
     pub due_at: i64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReactionSubjectKind {
+    PullRequest,
+    Issue,
+    Comment,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReactionSubject {
+    pub kind: ReactionSubjectKind,
+    pub url: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TimelineScan {
     pub since: i64,
@@ -552,6 +571,10 @@ pub struct PollState {
     pub check_scan: Option<CheckScan>,
     #[serde(default)]
     pub pending_reviews: BTreeSet<String>,
+    #[serde(default)]
+    pub reaction_counts: BTreeMap<String, BTreeMap<String, u64>>,
+    #[serde(default)]
+    pub pending_reaction_subjects: BTreeMap<String, ReactionSubject>,
     #[serde(default)]
     pub next_hydrate: i64,
     #[serde(default)]
@@ -654,6 +677,8 @@ mod tests {
         fields.remove("ci_passed_sha");
         fields.remove("ci_passed_episode");
         fields.remove("ci_saw_non_green");
+        fields.remove("reaction_counts");
+        fields.remove("pending_reaction_subjects");
         fields.insert("head".into(), serde_json::json!("existing-head"));
         let poll: PollState = serde_json::from_value(legacy).unwrap();
         assert_eq!(poll.head.as_deref(), Some("existing-head"));
@@ -663,6 +688,8 @@ mod tests {
         assert_eq!(poll.ci_passed_sha, None);
         assert_eq!(poll.ci_passed_episode, 0);
         assert!(!poll.ci_saw_non_green);
+        assert!(poll.reaction_counts.is_empty());
+        assert!(poll.pending_reaction_subjects.is_empty());
     }
 
     #[test]
