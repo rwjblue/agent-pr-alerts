@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, type ExecFileException } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { isTargetUrl } from "./recognize.ts";
 
@@ -34,13 +34,15 @@ export async function requireCommitWatchCli(signal?: AbortSignal) {
   }
 }
 
-function run(argv: string[], signal?: AbortSignal): Promise<string> {
+function run(argv: string[], signal?: AbortSignal, stateDir?: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(cliBinary(), argv, { cwd: "/", encoding: "utf8", timeout: 70_000, maxBuffer: 2 * 1024 * 1024, signal }, (error, stdout, stderr) => {
+    const env = stateDir === undefined ? process.env : { ...process.env, AGENT_PR_ALERTS_STATE_DIR: stateDir };
+    execFile(cliBinary(), argv, { cwd: "/", encoding: "utf8", timeout: 70_000, maxBuffer: 2 * 1024 * 1024, signal, env }, (error, stdout, stderr) => {
+      if (signal?.aborted) { reject(signal.reason); return; }
       if (error) {
         reject(new Error(error.code === "ENOENT"
           ? "Install agent-pr-alerts or set AGENT_PR_ALERTS_BIN."
-          : clean(stderr.trim() || error.message)));
+          : clean(stderr.trim() || error.message), { cause: error }));
         return;
       }
       resolve(stdout);
@@ -48,13 +50,30 @@ function run(argv: string[], signal?: AbortSignal): Promise<string> {
   });
 }
 
-export async function cli<T>(args: string[], consumer: string, signal?: AbortSignal): Promise<T> {
+export async function cli<T>(args: string[], consumer: string | undefined, signal?: AbortSignal, stateDir?: string): Promise<T> {
   const separator = args.indexOf("--");
-  const argv = separator === -1 ? [...args, "--consumer", consumer]
-    : [...args.slice(0, separator), "--consumer", consumer, ...args.slice(separator)];
-  const stdout = await run(argv, signal);
+  const recipient = consumer === undefined ? [] : [`--consumer=${consumer}`];
+  const argv = separator === -1 ? [...args, ...recipient]
+    : [...args.slice(0, separator), ...recipient, ...args.slice(separator)];
+  signal?.throwIfAborted();
+  const stdout = await run(argv, signal, stateDir);
   try { return JSON.parse(stdout) as T; }
   catch { throw new Error("agent-pr-alerts did not return JSON"); }
+}
+
+export async function cliStateDirectory(signal: AbortSignal) {
+  const args = ["doctor", "--json"];
+  const result = await cli<{ state_dir?: unknown }>([...args, "--state-dir-only"], undefined, signal).catch(error => {
+    // Reprobe every time: the launcher may now point to a different CLI.
+    if (!(error instanceof Error)) throw error;
+    const failure = error.cause as ExecFileException | undefined;
+    if (failure?.code !== 2 || failure.killed !== false || failure.signal !== null ||
+        !/^error: unexpected argument ['`]--state-dir-only['`] found(?: |$)/.test(error.message)) throw error;
+    return cli<{ state_dir?: unknown }>(args, undefined, signal);
+  });
+  const stateDir = result?.state_dir;
+  if (typeof stateDir !== "string" || !isAbsolute(stateDir)) throw new Error("Invalid Agent PR Alerts state directory");
+  return stateDir;
 }
 
 export function parseDelivery(value: unknown, consumer: string): Delivery | undefined {

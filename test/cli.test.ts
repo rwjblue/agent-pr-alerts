@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
+import { createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
@@ -18,6 +19,59 @@ function follower(env: NodeJS.ProcessEnv, consumer: string) {
 }
 
 const timed = { timeout: 35_000 };
+
+test("doctor --state-dir-only uses the normal profile lookup without creating state or contacting the daemon", timed, async t => {
+  const f = await fixture(t);
+  const lookup = (env: NodeJS.ProcessEnv) => JSON.parse(execFileSync(cliPath, ["doctor", "--json", "--state-dir-only"], { env, encoding: "utf8" }));
+  const root = join(f.dir, "xdg");
+  const defaultEnv = { ...f.env, AGENT_PR_ALERTS_STATE_DIR: undefined, XDG_STATE_HOME: root };
+  assert.deepEqual(lookup(defaultEnv), { state_dir: join(root, "agent-pr-alerts", "v2") });
+  assert.equal(existsSync(root), false);
+  await assert.rejects(f.cli("doctor", "--state-dir-only"), /required arguments were not provided:.*--json/s);
+
+  let connections = 0;
+  const server = createServer(socket => { connections++; socket.destroy(); });
+  const socketPath = join(f.dir, "rpc.sock");
+  server.listen(socketPath);
+  await once(server, "listening");
+  try {
+    // Keep the probe asynchronous so the sentinel can observe any connection.
+    assert.deepEqual(await f.json("doctor", "--state-dir-only"), { state_dir: f.dir });
+    assert.equal(connections, 0);
+    assert.equal(existsSync(join(f.dir, "watch.sqlite3")), false);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
+});
+
+test("events inbox --after pages across delivery gaps for one consumer without starting the service", timed, async t => {
+  const f = await fixture(t);
+  const pr = "https://github.com/acme/demo/pull/1";
+  const page = (consumer: string, after: number, ...args: string[]) =>
+    f.json<Delivery[]>("events", "inbox", "--consumer", consumer, "--after", String(after), ...args);
+  assert.deepEqual(await page("paging", 0), []);
+  assert.equal((await f.serviceStatus()).running, false);
+  await f.add(1, "paging");
+  await f.add(1, "another-consumer");
+  const ready = await f.waitForPoll(pr);
+  f.target(1).timeline = Array.from({ length: 3 }, (_, i) => comment(i + 1, ready.next_poll_at - 3 + i));
+  await f.time(ready.next_poll_at);
+  const [first, second, third] = await eventually(f.inboxProbe("paging"), rows => rows.length === 3);
+  const other = await eventually(f.inboxProbe("another-consumer"), rows => rows.length === 3);
+  assert.notEqual(other[0].id, first.id);
+  await f.cli("events", "ack", String(second.id), "--consumer", "paging");
+  await f.cli("service", "stop");
+  await f.waitForStop(true);
+
+  assert.deepEqual(await page("paging", 0, "--limit", "1"), [first]);
+  assert.deepEqual(await page("paging", first.id), [third]);
+  assert.deepEqual(await page("paging", third.id), []);
+  const history = await page("paging", first.id, "--history");
+  assert.deepEqual(history.map(row => [row.id, row.acked]), [[second.id, true], [third.id, false]]);
+  assert.deepEqual(await page("paging", 0), [first, third]);
+  assert.deepEqual(await page("another-consumer", 0), other);
+  assert.equal((await f.serviceStatus()).running, false);
+});
 
 test("explicit event filters update an active watch without restarting it or replaying deliveries", timed, async t => {
   const f = await fixture(t);
@@ -98,6 +152,10 @@ test("explicit event filters update an active watch without restarting it or rep
 
 test("default PR watches expire after seven quiet days, even with filtered activity", timed, async t => {
   const f = await fixture(t);
+  const daemon = f.trackChild(spawn(cliPath, ["service", "run"], { env: f.env, stdio: "ignore" }));
+  const exited = once(daemon, "exit");
+  void exited.catch(() => {}); // Readiness reports early spawn failures with fixture context.
+  await f.waitForDaemonReady({ child: daemon });
   const day = 86_400;
   const deadline = epoch + 7 * day;
   const pr = "https://github.com/acme/demo/pull/1";
@@ -145,7 +203,9 @@ test("default PR watches expire after seven quiet days, even with filtered activ
   assert.equal((await list("rolling")).expires_at, push + 7 * day);
   assert.deepEqual(await f.inbox("rolling"), [], "the push renews the CI-only watch without notifying it");
   await f.time(push + 7 * day);
-  await f.waitForStop();
+  // Do not poll the control socket while the idle listener is being closed.
+  assert.deepEqual(await exited, [0, null]);
+  assert.equal((await f.status()).running, false);
   assert.equal((await list("rolling")).end_reason, "expired");
 });
 

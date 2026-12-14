@@ -70,6 +70,9 @@ enum AlertsAction {
     Doctor {
         #[arg(long)]
         json: bool,
+        /// Report only the resolved state directory, without contacting the service.
+        #[arg(long, requires = "json")]
+        state_dir_only: bool,
     },
 }
 
@@ -170,6 +173,9 @@ enum EventCommand {
         recipient: Recipient,
         #[arg(long,default_value_t=30,value_parser=clap::value_parser!(u32).range(1..=100))]
         limit: u32,
+        /// Read deliveries with IDs strictly above this cursor without starting the service.
+        #[arg(long, value_parser = clap::value_parser!(i64).range(0..))]
+        after: Option<i64>,
         #[arg(long)]
         history: bool,
         #[arg(long)]
@@ -504,24 +510,31 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
             EventCommand::Inbox {
                 recipient,
                 limit,
+                after,
                 history,
                 json,
             } => {
                 let consumer = recipient.key()?;
-                let value = service::request(
-                    &p,
-                    Start::Existing,
-                    Request::Inbox {
-                        consumer,
-                        limit,
-                        history,
-                    },
-                )
-                .await?;
-                if value.is_none() && p.stopped() {
-                    bail!("service was stopped; use service start to resume it");
-                }
-                let v = value.unwrap_or_else(|| json!([]));
+                let v = if let Some(after) = after {
+                    serde_json::to_value(service::inbox_page(
+                        &p, &consumer, after, limit, history,
+                    )?)?
+                } else {
+                    let value = service::request(
+                        &p,
+                        Start::Existing,
+                        Request::Inbox {
+                            consumer,
+                            limit,
+                            history,
+                        },
+                    )
+                    .await?;
+                    if value.is_none() && p.stopped() {
+                        bail!("service was stopped; use service start to resume it");
+                    }
+                    value.unwrap_or_else(|| json!([]))
+                };
                 if json {
                     output(&v)?
                 } else {
@@ -664,7 +677,11 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                 })?;
             }
         }
-        AlertsAction::Doctor { json }
+        AlertsAction::Doctor {
+            state_dir_only: true,
+            ..
+        } => output(&json!({"state_dir": p.state}))?,
+        AlertsAction::Doctor { json, .. }
         | AlertsAction::Service {
             command: ServiceCommand::Status { json },
         } => {

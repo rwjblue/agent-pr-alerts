@@ -125,6 +125,25 @@ impl Store {
         Ok(migrations::set_pause(&self.0, paused)?)
     }
 
+    pub(crate) fn read_inbox(
+        db: Connection,
+        to: &str,
+        after: i64,
+        limit: u32,
+        history: bool,
+    ) -> Result<Vec<Delivery>> {
+        // Validate the same SQLite snapshot the cursor query will read. The daemon
+        // can migrate after the caller's initial saved-state check.
+        let tx = db.unchecked_transaction()?;
+        let rows = if migrations::inspect(&tx, i64::MAX)?.is_some() {
+            Self::inbox_from(&tx, to, after, limit, history)?
+        } else {
+            Vec::new()
+        };
+        tx.commit()?;
+        Ok(rows)
+    }
+
     pub(crate) fn read_snapshot(
         db: Connection,
         to: &str,
@@ -350,8 +369,18 @@ impl Store {
     }
 
     pub fn inbox(&self, to: &str, after: i64, limit: u32, history: bool) -> Result<Vec<Delivery>> {
+        Self::inbox_from(&self.0, to, after, limit, history)
+    }
+
+    fn inbox_from(
+        db: &Connection,
+        to: &str,
+        after: i64,
+        limit: u32,
+        history: bool,
+    ) -> Result<Vec<Delivery>> {
         consumer(to)?;
-        let mut stmt = self.0.prepare(&format!("{DELIVERY} WHERE d.consumer=?1 AND d.id>?2 AND (?3 OR d.acked IS NULL) ORDER BY d.id LIMIT ?4"))?;
+        let mut stmt = db.prepare(&format!("{DELIVERY} WHERE d.consumer=?1 AND d.id>?2 AND (?3 OR d.acked IS NULL) ORDER BY d.id LIMIT ?4"))?;
         Ok(stmt
             .query_map(params![to, after, history, limit.clamp(1, 100)], |r| {
                 Ok(delivery(r)?.0)
@@ -612,6 +641,26 @@ mod tests {
             repo: "demo".into(),
             kind: TargetKind::Issue { number: 5 },
         }
+    }
+
+    #[test]
+    fn read_inbox_rejects_a_schema_changed_since_saved_state_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("state.db");
+        let store = Store::open(&path).unwrap();
+        assert!(migrations::inspect(&store.0, i64::MAX).unwrap().is_some());
+        let unsupported = migrations::SCHEMA + 1;
+        store
+            .0
+            .pragma_update(None, "user_version", unsupported)
+            .unwrap();
+
+        let db = migrations::open_read(&path).unwrap();
+        let error = Store::read_inbox(db, "pi:a", 0, 100, false).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("unsupported watch database version {unsupported}")
+        );
     }
 
     #[test]

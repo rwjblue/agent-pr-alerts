@@ -140,14 +140,46 @@ type ToolResult = {
   content: ReadonlyArray<{ type: string; text?: string }>;
 };
 
+function textOutput(event: ToolResult): string {
+  return event.content.filter(item => item.type === "text").map(item => item.text).join("\n");
+}
+
+function bashOutput(event: ToolResult): string | undefined {
+  const data = object(event.structuredContent);
+  if (!data) return textOutput(event);
+  if (data.exit_code === 0 && data.truncated === false && typeof data.output === "string") return data.output;
+}
+
+export function commentUrlKey(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  const match = /^https:\/\/github\.com\/([A-Za-z0-9-]+\/[A-Za-z0-9_.-]+)\/(?:pull|issues)\/([1-9]\d*)#issuecomment-([1-9]\d*)$/.exec(value);
+  // Pull requests and issues share numbering; either path can link to a conversation comment.
+  if (match) return `${match[1].toLowerCase()}#${match[2]}:${match[3]}`;
+}
+
+export function postedCommentKey(event: ToolResult): string | undefined {
+  if (event.isError || event.toolName !== "bash" || typeof event.input.command !== "string") return;
+  let words = shellWords(event.input.command);
+  if (words?.[0] === "rtk" && words[1] === "bypass") words = words.slice(2);
+  if (words?.[0] !== "gh" || (words[1] !== "pr" && words[1] !== "issue") || words[2] !== "comment") return;
+  for (let i = 3; i < words.length; i++) {
+    const arg = words[i];
+    if (arg === null) return; // An opaque argument could be a mutation flag, not a comment body.
+    if (arg === "--") break;
+    if (/^--(?:edit-last|delete-last|create-if-none)(?:=|$)/.test(arg)) return;
+    // These options consume the next argument, even if quoted or spelled like a flag.
+    if (["-b", "--body", "-F", "--body-file", "--attach", "-R", "--repo"].includes(arg)) i++;
+  }
+  return commentUrlKey(bashOutput(event)?.trim());
+}
+
 export function createdToolTarget(event: ToolResult): string | undefined {
   if (event.isError) return;
-  const data = object(event.structuredContent);
-  const output = () => event.content.filter(item => item.type === "text").map(item => item.text).join("\n");
   if (event.toolName === "bash" && typeof event.input.command === "string") {
-    if (data && (data.exit_code !== 0 || data.truncated !== false || typeof data.output !== "string")) return;
-    return createdTarget(event.input.command, typeof data?.output === "string" ? data.output : output());
+    const output = bashOutput(event);
+    return output === undefined ? undefined : createdTarget(event.input.command, output);
   }
+  const data = object(event.structuredContent);
   if (!/^mcp__[\w]+__create_pull_request$/.test(event.toolName)) return;
   const { owner, repo } = event.input;
   if (typeof owner !== "string" || !/^[a-zA-Z0-9-]+$/.test(owner) ||
@@ -156,7 +188,7 @@ export function createdToolTarget(event: ToolResult): string | undefined {
   // Older servers only emit a minimal JSON text block with a `url` field.
   if (data?.isError === true) return;
   const structured = data?.structuredContent;
-  const row = structured === undefined ? jsonObject(output()) : object(structured);
+  const row = structured === undefined ? jsonObject(textOutput(event)) : object(structured);
   if (typeof row?.id !== "string" || !/^[1-9][0-9]*$/.test(row.id)) return;
   return prInRepo(structured === undefined ? row.url : row.html_url, `${owner}/${repo}`);
 }

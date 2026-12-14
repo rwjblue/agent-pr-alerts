@@ -26,8 +26,9 @@ export function runPiFixtures(installed: string, cli: string, coverage: "all" | 
   const patterns = coverage === "all" || coverage === "historical" ? [] : [`--test-name-pattern=${coverage === "older-cli"
     ? "Pi can register, read, and acknowledge a numbered watch|Pi explains an older CLI"
     : "Pi can register, read, and acknowledge a numbered watch"}`];
+  // The full suite runs serially and can exceed 90 seconds even when all per-test deadlines pass.
   execFileSync(process.execPath, ["--test", ...patterns, "test/pi.test.ts"], {
-    stdio: "inherit", timeout: 90_000,
+    stdio: "inherit", timeout: patterns.length ? 90_000 : 180_000,
     env: {
       ...process.env,
       AGENT_PR_ALERTS_PI_ENTRY: entry,

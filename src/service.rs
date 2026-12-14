@@ -119,6 +119,22 @@ fn check_private_dir(path: &Path) -> Result<()> {
     );
     Ok(())
 }
+/// Read a cursor page directly: an older daemon must not silently ignore the cursor.
+pub fn inbox_page(
+    paths: &Paths,
+    to: &str,
+    after: i64,
+    limit: u32,
+    history: bool,
+) -> Result<Vec<Delivery>> {
+    consumer(to)?;
+    if managed::saved(paths)?.is_none() {
+        return Ok(Vec::new());
+    }
+    let db = crate::store::migrations::open_read(&managed::database(paths)?)?;
+    Store::read_inbox(db, to, after, limit, history)
+}
+
 /// A snapshot coordinates an upgrade without waking an idle poller.
 pub async fn inbox_snapshot(paths: &Paths, to: &str, after: Option<i64>) -> Result<Value> {
     consumer(to)?;
