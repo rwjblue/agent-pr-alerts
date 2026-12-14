@@ -7,6 +7,11 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Get a single `checks_passed` alert in the default `ci` group when all checks
+  on a watched PR head or commit finish green after being pending or failing (or
+  when fast CI finishes after registration), without replaying already-green
+  historical PRs or adding extra GitHub API requests.
+  ([#53](https://github.com/rwjblue/agent-pr-alerts/pull/53))
 - Bind the Pi extension to a stable logical consumer (such as `project:<slug>`
   via `PI_PROJECT_SLUG`, `AGENT_PR_ALERTS_CONSUMER`, `/agent-pr-alerts consumer`,
   or the runtime bridge) so PR watches survive fresh-chat rotation. If you switch

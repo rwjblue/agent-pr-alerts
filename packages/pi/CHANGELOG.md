@@ -7,6 +7,10 @@ tarball is published there. Some bundle versions never appear on npm.
 
 ### Added
 
+- Wake an idle Pi chat and show a concise summary in `/agent-pr-alerts inbox`
+  when an up-to-date CLI emits a `checks_passed` rollup after all checks on a
+  watched PR head or commit pass.
+  ([#53](https://github.com/rwjblue/agent-pr-alerts/pull/53))
 - Bind a Pi chat to a stable logical consumer (`project:<slug>` via
   `PI_PROJECT_SLUG`, `AGENT_PR_ALERTS_CONSUMER`, `/agent-pr-alerts consumer`,
   or the runtime bridge) so PR watches survive session rotation. If you switch

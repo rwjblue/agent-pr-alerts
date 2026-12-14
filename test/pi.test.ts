@@ -13,7 +13,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import sourceExtension from "../packages/pi/index.ts";
 import { commentUrlKey, createdTarget, createdToolTarget, isCommitTarget, postedCommentKey } from "../packages/pi/recognize.ts";
 import { parseDelivery } from "../packages/pi/client.ts";
-import { check, comment, epoch, eventually, fixture } from "./github-fixture.ts";
+import { check, comment, epoch, eventually, fixture, pendingCheck } from "./github-fixture.ts";
 
 const prUrl = "https://github.com/acme/demo/pull/1";
 const issueUrl = "https://github.com/acme/demo/issues/2";
@@ -690,10 +690,14 @@ test("Pi registers a commit or landing SHA, shows commit alerts, and doesn't inf
   const next = await f.waitForStatus(s => s.coverage[0]?.last_ok_at === at);
   commit.checks = [check(1, "SUCCESS", at + 1)];
   await f.time(next.coverage[0].next_poll_at);
-  await eventually(f.inboxProbe("pi:commit"), rows => rows.some(row => row.kind === "check_recovered"));
-  assert.match((await chat.tool("agent_pr_inbox", {})).content[0].text, /check_recovered/);
+  await eventually(f.inboxProbe("pi:commit"), rows => rows.some(row => row.kind === "check_recovered") && rows.some(row => row.kind === "checks_passed"));
+  const inboxText = (await chat.tool("agent_pr_inbox", {})).content[0].text;
+  assert.match(inboxText, /check_recovered/);
+  assert.match(inboxText, /checks_passed/);
   await chat.command("inbox");
   assert.match(chat.confirmations.at(-1)!, /check recovered/);
+  await chat.command("inbox");
+  assert.match(chat.confirmations.at(-1)!, /all checks passed \(1 passed\)/);
   assert.deepEqual(await f.inbox("pi:commit"), []);
 });
 
@@ -3478,4 +3482,31 @@ test("an idle reservation that never starts a turn produces one passive notice a
   assert.notEqual(projected[0].content, messages[1].content, "the transcript remains untagged");
   chat.emit("agent_settled", { aborted: false });
   assert.deepEqual(chat.emit("context", { messages }), { messages: [] });
+});
+
+test("pending-to-green checks_passed wakes an idle Pi chat and renders cleanly in inbox", { timeout: 35_000 }, async t => {
+  const f = await fixture(t);
+  accelerateWakePolls(t);
+  useFixtureEnv(t, f);
+  const id = "checks-passed-wake";
+  const consumer = `pi:${id}`;
+  f.target(1).checks = [pendingCheck(1, epoch - 5), pendingCheck(2, epoch - 5)];
+  await f.add(1, consumer);
+  const ready = await f.waitForPoll(prUrl);
+  const chat = harness(f.dir, id);
+  chat.save();
+  chat.start();
+  f.beforeStop(() => { chat.emit("session_shutdown"); });
+  await eventually(() => chat.stats.has("agent-pr-alerts"), Boolean);
+  assert.equal(chat.turns.length, 0);
+
+  f.target(1).checks = [check(1, "SUCCESS", ready.next_poll_at - 2), check(2, "SUCCESS", ready.next_poll_at - 1)];
+  await f.time(ready.next_poll_at);
+  await eventually(() => chat.turns, rows => rows.length === 1);
+  assert.deepEqual(chat.turns[0].options, { triggerTurn: true, deliverAs: "followUp" });
+  const inboxText = (await chat.tool("agent_pr_inbox", {})).content[0].text;
+  assert.match(inboxText, /"kind":"checks_passed"/);
+  await chat.command("inbox");
+  assert.match(chat.confirmations.at(-1)!, /acme\/demo#1: all checks passed \(2 passed\)/);
+  assert.deepEqual(await f.inbox(consumer), []);
 });

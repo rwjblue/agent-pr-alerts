@@ -205,9 +205,9 @@ from the PR to its landing commit. List watches with `watch list`; stop a commit
 watch by URL, `OWNER/REPO@FULL_SHA`, or watch ID. A PR selector still identifies
 the PR watch, not its landing commit.
 
-Commit watches report new failures and recoveries from Checks and commit
-statuses attached to that exact SHA. They don't track a moving branch, report
-an all-clear, or stop on the first green scan. Old failures show up in watch
+Commit watches report new failures, recoveries, and all-checks-passed rollups
+from Checks and commit statuses attached to that exact SHA. They don't track a
+moving branch or stop on the first green scan. Old failures show up in watch
 status, not as unread alerts. Commit watches end at expiry (default seven days)
 or removal. Use `--ttl` to shorten one.
 
@@ -246,7 +246,7 @@ A watch gets all supported alerts for what GitHub resolves the target to:
 | --- | --- |
 | Pull request | `comments` (conversation and inline), `reviews`, `ci`, `state`, `conflicts` |
 | Issue | `comments`, `state` (close and reopen) |
-| Exact commit or a merged PR's landing commit | `ci` (failures and recoveries on that SHA) |
+| Exact commit or a merged PR's landing commit | `ci` (failures, recoveries, and all-checks-passed rollups on that SHA) |
 
 For a narrower watch, specify only the groups you want. For example, to get
 only CI alerts for a PR:

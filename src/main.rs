@@ -325,13 +325,30 @@ fn event_line(e: &Delivery) -> String {
         .as_str()
         .or_else(|| e.details["verdict"].as_str())
         .or_else(|| e.details["path"].as_str())
-        .or_else(|| e.details["author"].as_str());
+        .or_else(|| e.details["author"].as_str())
+        .map(safe)
+        .or_else(|| {
+            if e.kind == model::EventKind::ChecksPassed
+                && let (Some(passed), Some(total)) = (
+                    e.details["passed_count"].as_u64(),
+                    e.details["check_count"].as_u64(),
+                )
+            {
+                Some(if passed == total {
+                    format!("{passed} passed")
+                } else {
+                    format!("{passed}/{total} passed")
+                })
+            } else {
+                None
+            }
+        });
     format!(
         "#{} {} — {}{}",
         e.id,
         e.target_url,
         e.kind.label(),
-        hint.map(|s| format!(" ({})", safe(s))).unwrap_or_default()
+        hint.map(|s| format!(" ({s})")).unwrap_or_default()
     )
 }
 

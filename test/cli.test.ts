@@ -6,7 +6,7 @@ import { createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
-import { check, cliPath, comment, epoch, eventually, fixture, iso, legacy, waitForDoctor, type Delivery } from "./github-fixture.ts";
+import { check, cliPath, comment, epoch, eventually, fixture, iso, legacy, pendingCheck, waitForDoctor, type Delivery } from "./github-fixture.ts";
 
 function follower(env: NodeJS.ProcessEnv, consumer: string) {
   const child = spawn(cliPath, ["events", "follow", "--consumer", consumer], { env, stdio: ["ignore", "pipe", "pipe"] });
@@ -536,3 +536,80 @@ for (const size of [30, 100]) {
     assert.equal(f.requestLog.filter(row => row.at === epoch + 901).length, 0);
   });
 }
+
+test("checks_passed emits once on pending-to-green, skips historical green, and handles reruns, new heads, and recovery", timed, async t => {
+  const f = await fixture(t);
+  const prUrl = "https://github.com/acme/demo/pull/1";
+  const oldPrUrl = "https://github.com/acme/demo/pull/3";
+  const pr = f.target(1);
+  const oldPr = f.target(3);
+  pr.checks = [pendingCheck(1, epoch - 5), pendingCheck(2, epoch - 5)];
+  oldPr.checks = [check(1, "SUCCESS", epoch - 120), check(2, "SUCCESS", epoch - 60)];
+  await Promise.all([f.add(1, "ci"), f.add(3, "historical")]);
+  const initial = await f.waitForStatus(s => s.targets === 2 && s.coverage.every(row => row.last_ok_at === epoch));
+  assert.deepEqual(await f.inbox("historical"), [], "already-green historical PR does not spam checks_passed");
+  assert.deepEqual(await f.inbox("ci"), []);
+
+  // Pending -> green emits exactly 1 rollup checks_passed event.
+  let at = initial.coverage.find(row => row.target === prUrl)!.next_poll_at;
+  pr.checks = [check(1, "SUCCESS", at - 5), check(2, "SUCCESS", at - 1)];
+  await f.time(at);
+  const firstGreen = await eventually(f.inboxProbe("ci"), rows => rows.length === 1);
+  assert.equal(firstGreen[0].kind, "checks_passed");
+  assert.deepEqual(firstGreen[0].details, {
+    head_sha: "head-1",
+    check_count: 2,
+    passed_count: 2,
+    completed_at: at - 1,
+  });
+  assert.match(await f.cli("events", "inbox", "--consumer", "ci"), /all checks passed \(2 passed\)/);
+
+  // Steady-state green polls do not duplicate checks_passed.
+  at = (await f.waitForPoll(prUrl, at)).next_poll_at;
+  await f.time(at);
+  await f.waitForPoll(prUrl, at);
+  assert.equal((await f.inbox("ci")).length, 1);
+
+  // Rerun: passed -> pending -> passed emits checks_passed once on the new green transition.
+  at = (await f.waitForPoll(prUrl, at)).next_poll_at;
+  pr.checks = [check(1, "SUCCESS", at - 10), pendingCheck(2, at - 2)];
+  await f.time(at);
+  await f.waitForPoll(prUrl, at);
+  assert.equal((await f.inbox("ci")).length, 1);
+
+  at = (await f.waitForPoll(prUrl, at)).next_poll_at;
+  pr.checks = [check(1, "SUCCESS", at - 10), { ...check(2, "SUCCESS", at - 1), id: "check-2-rerun" }];
+  await f.time(at);
+  const afterRerun = await eventually(f.inboxProbe("ci"), rows => rows.length === 2);
+  assert.equal(afterRerun[1].kind, "checks_passed");
+  assert.equal(afterRerun[1].details.completed_at, at - 1);
+
+  // New head push: HeadChanged -> pending -> green emits checks_passed for the new SHA.
+  at = (await f.waitForPoll(prUrl, at)).next_poll_at;
+  pr.head = "a".repeat(64);
+  pr.checks = [pendingCheck(10, at - 1)];
+  await f.time(at);
+  await eventually(f.inboxProbe("ci"), rows => rows.some(row => row.kind === "head_changed"));
+
+  at = (await f.waitForPoll(prUrl, at)).next_poll_at;
+  pr.checks = [check(10, "SUCCESS", at - 1)];
+  await f.time(at);
+  const afterPush = await eventually(f.inboxProbe("ci"), rows => rows.filter(row => row.kind === "checks_passed").length === 3);
+  assert.equal(afterPush.at(-1)!.details.head_sha, "a".repeat(64));
+
+  // Failed -> fixed -> green on the same SHA emits check_failed, then check_recovered + checks_passed.
+  at = (await f.waitForPoll(prUrl, at)).next_poll_at;
+  pr.checks = [{ ...check(10, "FAILURE", at - 1), id: "check-10-fail" }];
+  await f.time(at);
+  await eventually(f.inboxProbe("ci"), rows => rows.some(row => row.kind === "check_failed"));
+
+  at = (await f.waitForPoll(prUrl, at)).next_poll_at;
+  pr.checks = [{ ...check(10, "SUCCESS", at - 1), id: "check-10-pass" }];
+  await f.time(at);
+  const afterFix = await eventually(f.inboxProbe("ci"), rows => rows.filter(row => row.kind === "checks_passed").length === 4);
+  assert(afterFix.some(row => row.kind === "check_recovered"));
+  assert.equal(afterFix.filter(row => row.kind === "checks_passed").length, 4);
+  assert.deepEqual(await f.inbox("historical"), [], "historical PR stays quiet across steady-state polls");
+  assert.equal(f.requestLog.filter(row => row.at >= epoch && row.query !== "Poll" && row.query !== "Resolve" && row.query !== "Identity" && row.query !== "reviews" && row.query !== "comments").length, 0);
+  void oldPrUrl;
+});
