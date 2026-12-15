@@ -5,7 +5,7 @@ tarball is published there. Some bundle versions never appear on npm.
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-12-15
+## [0.3.1] - 2026-12-15
 
 ### Added
 
@@ -107,8 +107,8 @@ tarball is published there. Some bundle versions never appear on npm.
   starting a model turn. Updates wait in the inbox while the chat is closed.
   ([#1](https://github.com/rwjblue/agent-pr-alerts/pull/1))
 
-[unreleased]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.3.0...HEAD
-[0.3.0]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.2.0...v0.3.0
+[unreleased]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.2.0...v0.3.1
 [0.2.0]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/rwjblue/agent-pr-alerts/compare/v0.1.0...v0.1.2
