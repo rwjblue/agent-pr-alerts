@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync, realpathSync, symlinkSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
+import { minimumCommitWatchCli } from "../packages/pi/client.ts";
+import { compareVersions } from "./changelog.ts";
 import { command } from "./command.ts";
 import { piPackage } from "./release.ts";
 
@@ -12,7 +14,7 @@ export function installPi(tarball: string, scratch: string) {
   return realpathSync(join(scratch, "node_modules", piPackage));
 }
 
-export function runPiFixtures(installed: string, cli: string, coverage: "all" | "historical" | "numbered" | "older-cli") {
+export function runPiFixtures(installed: string, cli: string, coverage: "all" | "numbered" | { version: string }) {
   const manifest = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
   const entry = resolve(installed, manifest.pi.extensions[0]);
   assert.ok(entry.startsWith(installed + "/"), "Packaged Pi entry must be inside the package.");
@@ -23,9 +25,11 @@ export function runPiFixtures(installed: string, cli: string, coverage: "all" | 
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
-  const patterns = coverage === "all" || coverage === "historical" ? [] : [`--test-name-pattern=${coverage === "older-cli"
+  const publishedCli = typeof coverage === "object" ? coverage.version : "";
+  const olderCli = publishedCli && compareVersions(publishedCli, minimumCommitWatchCli) < 0;
+  const patterns = olderCli || coverage === "numbered" ? [`--test-name-pattern=${olderCli
     ? "Pi can register, read, and acknowledge a numbered watch|Pi explains an older CLI"
-    : "Pi can register, read, and acknowledge a numbered watch"}`];
+    : "Pi can register, read, and acknowledge a numbered watch"}`] : [];
   // The full suite runs serially and can exceed 90 seconds even when all per-test deadlines pass.
   execFileSync(process.execPath, ["--test", ...patterns, "test/pi.test.ts"], {
     stdio: "inherit", timeout: patterns.length ? 90_000 : 180_000,
@@ -33,8 +37,7 @@ export function runPiFixtures(installed: string, cli: string, coverage: "all" | 
       ...process.env,
       AGENT_PR_ALERTS_PI_ENTRY: entry,
       AGENT_PR_ALERTS_TEST_BIN: cli,
-      AGENT_PR_ALERTS_TEST_OLDER_CLI: coverage === "older-cli" ? "1" : "",
-      AGENT_PR_ALERTS_TEST_HISTORICAL_CLI: coverage === "historical" ? "1" : "",
+      AGENT_PR_ALERTS_TEST_CLI_VERSION: publishedCli,
     },
   });
 }

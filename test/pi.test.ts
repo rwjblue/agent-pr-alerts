@@ -12,13 +12,20 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import sourceExtension from "../packages/pi/index.ts";
 import { commentUrlKey, createdTarget, createdToolTarget, isCommitTarget, postedCommentKey } from "../packages/pi/recognize.ts";
-import { parseDelivery } from "../packages/pi/client.ts";
+import { minimumCommitWatchCli, parseDelivery } from "../packages/pi/client.ts";
+import { compareVersions } from "../scripts/changelog.ts";
 import { check, comment, epoch, eventually, fixture, pendingCheck, reaction } from "./github-fixture.ts";
 
 const prUrl = "https://github.com/acme/demo/pull/1";
 const issueUrl = "https://github.com/acme/demo/issues/2";
 const sha = "abcd".repeat(10);
 const commitUrl = `https://github.com/acme/demo/commit/${sha}`;
+// Only tagged CLIs have a fixed feature set. Always test the checkout's new features.
+const publishedCli = process.env.AGENT_PR_ALERTS_TEST_CLI_VERSION;
+const supports = (since: string) => !publishedCli || compareVersions(publishedCli, since) >= 0;
+const hasRollups = supports("0.3.0");
+const hasReactions = supports("0.3.0");
+const hasInboxPaging = supports("0.3.0");
 const entry = process.env.AGENT_PR_ALERTS_PI_ENTRY;
 const extension: typeof sourceExtension = entry ? (await import(pathToFileURL(entry).href)).default : sourceExtension;
 
@@ -457,7 +464,10 @@ test("Pi forwards explicit event filters and updates without falling back to a b
   t.after(() => { chat.emit("session_shutdown"); });
 
   const list = () => f.json<Array<{ id: number; groups: string[] }>>("watch", "list", "--consumer", "pi:filters");
-  await assert.rejects(chat.tool("agent_pr_watch", { target: issueUrl, events: ["ci"] }), /allowed groups: comments, state, reactions/);
+  const reactions = hasReactions ? ["reactions"] : [];
+  const issueGroups = ["comments", "state", ...reactions];
+  await assert.rejects(chat.tool("agent_pr_watch", { target: issueUrl, events: ["ci"] }),
+    new RegExp(`allowed groups: ${issueGroups.join(", ")} \\(or all\\)`));
   await chat.command(`watch ${prUrl} --events all,ci`);
   assert.match(chat.notices.at(-1) ?? "", /use --events all by itself/);
   assert.deepEqual(await list(), []);
@@ -467,7 +477,6 @@ test("Pi forwards explicit event filters and updates without falling back to a b
   assert.deepEqual(issue.groups, ["comments"]);
   const reset = await chat.tool("agent_pr_watch", { target: issueUrl, events: ["all"] });
   assert.equal(JSON.parse(reset.content[0].text).id, issue.id);
-  const issueGroups = ["comments", "state", "reactions"];
   assert.deepEqual(JSON.parse(reset.content[0].text).groups, issueGroups);
   await chat.command(`watch ${prUrl} --events ci`);
   const [pr] = await list();
@@ -475,8 +484,8 @@ test("Pi forwards explicit event filters and updates without falling back to a b
   await chat.command(`watch ${prUrl}`);
   assert.match(chat.notices.at(-1) ?? "", /events: ci$/);
   await chat.command(`watch ${prUrl} --events all`);
-  const groups = ["comments", "reviews", "ci", "state", "conflicts", "reactions"];
-  assert.match(chat.notices.at(-1) ?? "", /events: comments, reviews, ci, state, conflicts, reactions$/);
+  const groups = ["comments", "reviews", "ci", "state", "conflicts", ...reactions];
+  assert(chat.notices.at(-1)?.endsWith(`events: ${groups.join(", ")}`));
   assert.deepEqual(await list().then(rows => rows.map(row => [row.id, row.groups])), [[pr.id, groups], [issue.id, issueGroups]]);
   await chat.command("list");
   assert(chat.pickers.at(-1)?.items.some(item => item.endsWith(`events: ${groups.join(", ")}`)));
@@ -596,7 +605,7 @@ test("Pi wakes and labels a PR merge conflict", { timeout: 35_000 }, async t => 
 });
 
 test("Pi keeps its inbox cursor while the running daemon is replaced", {
-  skip: process.env.AGENT_PR_ALERTS_TEST_HISTORICAL_CLI === "1" ? "requires the checkout startup gate" : false,
+  skip: publishedCli ? "requires the checkout startup gate" : false,
   timeout: 20_000,
 }, async t => {
   const f = await fixture(t);
@@ -691,19 +700,22 @@ test("Pi registers a commit or landing SHA, shows commit alerts, and doesn't inf
   const next = await f.waitForStatus(s => s.coverage[0]?.last_ok_at === at);
   commit.checks = [check(1, "SUCCESS", at + 1)];
   await f.time(next.coverage[0].next_poll_at);
-  await eventually(f.inboxProbe("pi:commit"), rows => rows.some(row => row.kind === "check_recovered") && rows.some(row => row.kind === "checks_passed"));
+  await eventually(f.inboxProbe("pi:commit"), rows => rows.some(row => row.kind === "check_recovered")
+    && (!hasRollups || rows.some(row => row.kind === "checks_passed")));
   const inboxText = (await chat.tool("agent_pr_inbox", {})).content[0].text;
   assert.match(inboxText, /check_recovered/);
-  assert.match(inboxText, /checks_passed/);
+  assert.equal(inboxText.includes("checks_passed"), hasRollups);
   await chat.command("inbox");
   assert.match(chat.confirmations.at(-1)!, /check recovered/);
-  await chat.command("inbox");
-  assert.match(chat.confirmations.at(-1)!, /all checks passed \(1 passed\)/);
+  if (hasRollups) {
+    await chat.command("inbox");
+    assert.match(chat.confirmations.at(-1)!, /all checks passed \(1 passed\)/);
+  }
   assert.deepEqual(await f.inbox("pi:commit"), []);
 });
 
 test("Pi explains an older CLI when registering a commit watch", {
-  skip: process.env.AGENT_PR_ALERTS_TEST_OLDER_CLI !== "1", timeout: 35_000,
+  skip: supports(minimumCommitWatchCli), timeout: 35_000,
 }, async t => {
   const f = await fixture(t);
   useFixtureEnv(t, f);
@@ -1388,6 +1400,7 @@ mode=$(cat ${shellQuote(mode)})
 case "$1 $2 \${3:-}" in
   'doctor --json --state-dir-only')
     case "$mode" in
+      modern) exec ${shellQuote(f.env.AGENT_PR_ALERTS_BIN)} doctor --json ;;
       legacy) echo "error: unexpected argument '--state-dir-only' found" >&2; exit 2 ;;
       permission) echo 'agent-pr-alerts: permission denied looking up profile' >&2; exit 1 ;;
       malformed) echo '{"state_dir": "not-absolute"}'; exit 0 ;;
@@ -1519,7 +1532,7 @@ test("agent_pr_ack all reports the original batch and stops after a directory re
   const bin = shellQuote(old.env.AGENT_PR_ALERTS_BIN);
   await writeFile(wrapper, `#!/bin/sh
 set -eu
-if [ "$1 $2 $3" = 'events ack 1' ]; then
+if [ "$1 $2 \${3:-}" = 'events ack 1' ]; then
   result=$(${bin} "$@")
   touch ${shellQuote(entered)}
   while [ ! -f ${shellQuote(released)} ]; do sleep 0.05; done
@@ -1709,7 +1722,7 @@ test("self-comment candidates do not hide new feedback behind an older unread in
     "--metadata-only", "--consumer", consumer);
   assert.equal(later.delivery.acked, false);
   const page = () => chat.tool("agent_pr_inbox", { after_delivery_id: backlog.at(-1)!.id, limit: 1 });
-  if (process.env.AGENT_PR_ALERTS_TEST_HISTORICAL_CLI === "1") {
+  if (!hasInboxPaging) {
     await assert.rejects(page, /Inbox paging needs a newer agent-pr-alerts CLI/);
     assert.match((await chat.tool("agent_pr_inbox", {})).content[0].text, /comment_created/);
   } else {
@@ -1758,7 +1771,7 @@ for (const mixed of [false, true]) {
 }
 
 test("self-comment lookup pages through fresh unread deliveries without acknowledging beyond its snapshot", {
-  skip: process.env.AGENT_PR_ALERTS_TEST_HISTORICAL_CLI === "1", timeout: 20_000,
+  skip: !hasInboxPaging, timeout: 20_000,
 }, async t => {
   const f = await fixture(t);
   accelerateWakePolls(t);
@@ -3485,7 +3498,9 @@ test("an idle reservation that never starts a turn produces one passive notice a
   assert.deepEqual(chat.emit("context", { messages }), { messages: [] });
 });
 
-test("pending-to-green checks_passed wakes an idle Pi chat and renders cleanly in inbox", { timeout: 35_000 }, async t => {
+test("pending-to-green checks_passed wakes an idle Pi chat and renders cleanly in inbox", {
+  skip: !hasRollups, timeout: 35_000,
+}, async t => {
   const f = await fixture(t);
   accelerateWakePolls(t);
   useFixtureEnv(t, f);
@@ -3512,7 +3527,9 @@ test("pending-to-green checks_passed wakes an idle Pi chat and renders cleanly i
   assert.deepEqual(await f.inbox(consumer), []);
 });
 
-test("reaction_added wakes an idle Pi chat and renders emoji, author, and subject cleanly in inbox", { timeout: 35_000 }, async t => {
+test("reaction_added wakes an idle Pi chat and renders emoji, author, and subject cleanly in inbox", {
+  skip: !hasReactions, timeout: 35_000,
+}, async t => {
   const f = await fixture(t);
   accelerateWakePolls(t);
   useFixtureEnv(t, f);

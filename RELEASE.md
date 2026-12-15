@@ -42,6 +42,7 @@ fixed. Skip internal changes.
    `mise run release:pi --behavior` and `mise run release:pi-compat` for
    fixture-backed checks of the packed extension. The latter reads
    published npm/GitHub metadata and needs the historical CLI tags locally.
+   Verify the Linux `pi-compat` job on the preparation PR before tagging.
 3. Identify the **exact reviewed, merged preparation commit** on `main`. When
    separately approved to publish, push just its protected tag. Release one
    tag at a time; wait for its workflow to finish before the next tag.
