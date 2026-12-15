@@ -8,11 +8,10 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { compareVersions, stable } from "../../../scripts/changelog.ts";
+import { stable } from "../../../scripts/changelog.ts";
 import { command } from "../../../scripts/command.ts";
 import { installPi, runPiFixtures } from "../../../scripts/pi-fixtures.ts";
 import { piPackage, readRelease, stagedNames } from "../../../scripts/release.ts";
-import { minimumCommitWatchCli } from "../../../packages/pi/client.ts";
 
 const registry = "https://registry.npmjs.org";
 const repo = process.env.GITHUB_REPOSITORY ?? "rwjblue/agent-pr-alerts";
@@ -60,8 +59,7 @@ try {
     // Compile the historical source with the same debug-only fixture hooks, not a production binary.
     command("cargo", ["build", "--locked", "--manifest-path", join(source, "Cargo.toml"), "--target-dir", target]);
     console.log(`Candidate Pi + published CLI ${version} (debug behavioral check)`);
-    runPiFixtures(candidate, join(target, "debug", "agent-pr-alerts"),
-      compareVersions(version, minimumCommitWatchCli) < 0 ? "older-cli" : "historical");
+    runPiFixtures(candidate, join(target, "debug", "agent-pr-alerts"), { version });
   }
 } finally {
   rmSync(scratch, { recursive: true, force: true });
