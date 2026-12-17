@@ -3,7 +3,11 @@ use super::*;
 use crate::store::migrations;
 use serde::{Deserialize, Serialize};
 use std::process::{Child, Command};
-use std::{io::Write, os::fd::FromRawFd, time::SystemTime};
+use std::{
+    io::Write,
+    os::fd::{AsRawFd, FromRawFd, RawFd},
+    time::SystemTime,
+};
 use tokio::process::ChildStdout;
 
 const FOREGROUND_WAIT: Duration = Duration::from_secs(3);
@@ -385,6 +389,37 @@ pub(super) fn inherited_lock(paths: &Paths) -> Result<File> {
     Ok(lock)
 }
 
+/// Release the launch lock once startup completes.
+///
+/// In a detached daemon `launch` occupies `STDIN_FILENO` (fd 0). Simply dropping
+/// it would leave fd 0 unallocated so later `pipe()` calls can reuse fd 0; on
+/// macOS, `posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT` and `adddup2(0, 0)`
+/// leaves `FD_CLOEXEC` set on fd 0 and starts child processes with closed stdin.
+/// Atomically replacing fd 0 with `/dev/null` via `dup2` releases `launch.lock`
+/// while keeping fd 0 occupied.
+pub(super) fn release_launch_lock(launch: File, detached: bool) {
+    if detached && launch.as_raw_fd() == libc::STDIN_FILENO {
+        replace_fd_with_devnull(launch, libc::STDIN_FILENO);
+    } else {
+        drop(launch);
+    }
+}
+
+fn replace_fd_with_devnull(file: File, target_fd: RawFd) {
+    if file.as_raw_fd() == target_fd
+        && let Ok(devnull) = File::open("/dev/null")
+    {
+        // SAFETY: `devnull` is an open descriptor and `target_fd` is owned by `file`.
+        // `dup2` atomically closes `file`'s descriptor (releasing its flock) and
+        // installs `/dev/null` on `target_fd`.
+        if unsafe { libc::dup2(devnull.as_raw_fd(), target_fd) } == target_fd {
+            std::mem::forget(file);
+            return;
+        }
+    }
+    drop(file);
+}
+
 pub(super) struct BootWatch(Option<std::sync::mpsc::Sender<()>>);
 impl BootWatch {
     pub(super) fn start() -> Result<Self> {
@@ -657,5 +692,28 @@ mod tests {
                 .to_string()
                 .contains("exited before readiness")
         );
+    }
+
+    #[test]
+    fn replace_fd_with_devnull_releases_lock_and_keeps_descriptor_open() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("launch.lock");
+        let locked = lock_file(&path).unwrap();
+        locked.try_lock().unwrap();
+        let target_fd = locked.as_raw_fd();
+
+        // Another open of the same file cannot acquire the lock yet.
+        let probe = lock_file(&path).unwrap();
+        assert!(matches!(probe.try_lock(), Err(TryLockError::WouldBlock)));
+
+        replace_fd_with_devnull(locked, target_fd);
+
+        // The flock is released immediately, while `target_fd` stays open (now `/dev/null`).
+        probe.try_lock().unwrap();
+        assert_ne!(unsafe { libc::fcntl(target_fd, libc::F_GETFD) }, -1);
+        // Clean up the replaced descriptor owned by this test.
+        unsafe {
+            libc::close(target_fd);
+        }
     }
 }

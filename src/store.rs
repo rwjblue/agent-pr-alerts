@@ -121,7 +121,7 @@ fn delivery(row: &Row<'_>) -> rusqlite::Result<(Delivery, Option<String>)> {
     ))
 }
 
-const OUTBOX: &str = "SELECT id,delivery_id,watch_id,event_id,consumer,wake_consumer,idempotency_key,requested_policy,payload,status,attempts,next_attempt_at,created_at,updated_at,settled_at,last_error,wake_store_incarnation_id,wake_delivery_id,wake_event_id,wake_canonical_sha256,wake_effective_policy,wake_duplicate FROM wake_outbox";
+const OUTBOX: &str = "SELECT id,delivery_id,watch_id,event_id,consumer,wake_consumer,idempotency_key,requested_policy,payload,status,attempts,next_attempt_at,created_at,updated_at,settled_at,last_error,wake_store_incarnation_id,wake_delivery_id,wake_event_id,wake_canonical_sha256,wake_effective_policy,wake_duplicate,wake_quarantine_reason FROM wake_outbox";
 
 fn outbox_entry(row: &Row<'_>) -> rusqlite::Result<OutboxEntry> {
     let status_text: String = row.get(9)?;
@@ -150,6 +150,7 @@ fn outbox_entry(row: &Row<'_>) -> rusqlite::Result<OutboxEntry> {
         wake_canonical_sha256: row.get(19)?,
         wake_effective_policy: row.get(20)?,
         wake_duplicate: row.get::<_, Option<i64>>(21)?.map(|v| v != 0),
+        wake_quarantine_reason: row.get(22)?,
     })
 }
 
@@ -335,16 +336,19 @@ impl Store {
         store_incarnation_from(&self.0)
     }
 
-    pub fn rotate_store_incarnation(&mut self) -> Result<String> {
+    pub fn rotate_store_incarnation(&mut self) -> Result<Value> {
         let next = wake::new_store_incarnation()?;
         let tx = self.0.transaction()?;
+        let previous = store_incarnation_from(&tx)?;
         tx.execute(
             "INSERT INTO metadata(key, value) VALUES ('store_incarnation', ?1)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             [&next],
         )?;
+        let mut status = wake_status_from(&tx)?;
+        status["previous_store_incarnation"] = Value::String(previous);
         tx.commit()?;
-        Ok(next)
+        Ok(status)
     }
 
     pub fn wake_config(&self) -> Result<WakeConfig> {
@@ -363,6 +367,12 @@ impl Store {
         outbox_counts_from(&self.0)
     }
 
+    pub fn has_active_wake_outbox(&self) -> Result<bool> {
+        Ok(self.wake_config()?.enabled
+            && !self.control()?.paused
+            && self.outbox_counts()?.pending > 0)
+    }
+
     pub fn outbox_list(
         &self,
         status: Option<OutboxStatus>,
@@ -372,7 +382,7 @@ impl Store {
         outbox_list_from(&self.0, status, to, limit)
     }
 
-    pub fn set_wake_config(&mut self, config: &WakeConfig) -> Result<Value> {
+    pub fn set_wake_config(&mut self, config: &WakeConfig, at: i64) -> Result<Value> {
         config.validate()?;
         let tx = self.0.transaction()?;
         let prior = wake_config_from(&tx)?;
@@ -394,6 +404,16 @@ impl Store {
                 [],
             )?;
         }
+        if config.enabled && *config != prior {
+            // When an operator enables or updates the Wake target (e.g. fixing a
+            // broken binary path), make backed-off pending rows immediately eligible.
+            tx.execute(
+                "UPDATE wake_outbox
+                 SET next_attempt_at = MIN(next_attempt_at, ?1)
+                 WHERE status='pending'",
+                [at],
+            )?;
+        }
         let status = wake_status_from(&tx)?;
         tx.commit()?;
         Ok(status)
@@ -406,7 +426,7 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<OutboxEntry>> {
         let mut stmt = self.0.prepare(&format!(
-            "{OUTBOX} WHERE status='pending' AND (?1 OR next_attempt_at<=?2) ORDER BY next_attempt_at ASC, id ASC LIMIT ?3"
+            "{OUTBOX} WHERE status='pending' AND (?1 OR next_attempt_at<=?2) ORDER BY id ASC LIMIT ?3"
         ))?;
         Ok(stmt
             .query_map(
@@ -461,18 +481,22 @@ impl Store {
             }
             if entry.created_at < at - wake::OUTBOX_MAX_AGE {
                 let reason = "outbox retention exceeded before Agent Wake accepted delivery";
+                let error = match entry.last_error.as_deref().filter(|s| !s.is_empty()) {
+                    Some(prev) => format!("{reason} (last error: {prev})"),
+                    None => reason.into(),
+                };
                 tx.execute(
                     "UPDATE wake_outbox
-                     SET status='expired', settled_at=?2, updated_at=?2, last_error=COALESCE(last_error, ?3)
+                     SET status='expired', settled_at=?2, updated_at=?2, last_error=?3
                      WHERE id=?1",
-                    params![outbox_id, at, reason],
+                    params![outbox_id, at, error],
                 )?;
                 let updated =
                     tx.query_row(&format!("{OUTBOX} WHERE id=?1"), [outbox_id], outbox_entry)?;
                 tx.commit()?;
                 return Ok(OutboxAttemptAction::Expired {
                     entry: updated,
-                    reason: reason.into(),
+                    reason: error,
                 });
             }
             // Only skip on pre-export ACK or explicit watch removal when no prior
@@ -580,7 +604,8 @@ impl Store {
                  wake_event_id=?5,
                  wake_canonical_sha256=?6,
                  wake_effective_policy=?7,
-                 wake_duplicate=?8
+                 wake_duplicate=?8,
+                 wake_quarantine_reason=?9
              WHERE id=?1",
             params![
                 outbox_id,
@@ -591,6 +616,7 @@ impl Store {
                 receipt.canonical_sha256,
                 receipt.effective_policy,
                 i64::from(receipt.duplicate),
+                receipt.quarantine_reason,
             ],
         )?;
         let updated = tx.query_row(&format!("{OUTBOX} WHERE id=?1"), [outbox_id], outbox_entry)?;
@@ -671,7 +697,11 @@ impl Store {
              SET status='expired',
                  settled_at=?1,
                  updated_at=?1,
-                 last_error=COALESCE(last_error, 'outbox retention exceeded before Agent Wake accepted delivery')
+                 last_error=CASE
+                     WHEN last_error IS NULL OR last_error=''
+                         THEN 'outbox retention exceeded before Agent Wake accepted delivery'
+                     ELSE 'outbox retention exceeded before Agent Wake accepted delivery (last error: ' || last_error || ')'
+                 END
              WHERE status='pending' AND created_at<?2",
             params![at, outbox_expire_cutoff],
         )?;
@@ -1504,7 +1534,7 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        db.set_wake_config(&cfg).unwrap();
+        db.set_wake_config(&cfg, 90).unwrap();
 
         let t = target();
         db.add(
@@ -1558,7 +1588,7 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        db.set_wake_config(&cfg).unwrap();
+        db.set_wake_config(&cfg, 90).unwrap();
 
         let t = target();
         db.add(
@@ -1629,7 +1659,7 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        db.set_wake_config(&cfg).unwrap();
+        db.set_wake_config(&cfg, 90).unwrap();
 
         let t = target();
         db.add(
@@ -1745,8 +1775,114 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut db = Store::open(&dir.path().join("state.db")).unwrap();
         let before = db.store_incarnation().unwrap();
-        let after = db.rotate_store_incarnation().unwrap();
+        let result = db.rotate_store_incarnation().unwrap();
+        let after = result["store_incarnation"].as_str().unwrap().to_owned();
+        assert_eq!(result["previous_store_incarnation"], before);
         assert_ne!(before, after);
         assert_eq!(db.store_incarnation().unwrap(), after);
+    }
+
+    #[test]
+    fn wake_outbox_preserves_source_order_expiry_reason_and_active_liveness() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(&dir.path().join("state.db")).unwrap();
+        let mut cfg = wake::WakeConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        db.set_wake_config(&cfg, 90).unwrap();
+        assert!(!db.has_active_wake_outbox().unwrap());
+
+        let t = target();
+        db.add(
+            &t,
+            "alice/demo#5",
+            Subscription::new("local", Some(3600), Until::Terminal, &[]),
+            100,
+        )
+        .unwrap();
+        let job = db.jobs(100).unwrap().remove(0);
+        db.save(
+            &job,
+            vec![Fact {
+                key: "comment:1".into(),
+                kind: EventKind::CommentCreated,
+                source_at: Some(105),
+                node_id: None,
+                details: value!({"author":"bob"}),
+            }],
+            None,
+            false,
+            110,
+        )
+        .unwrap();
+        let job2 = db.jobs(120).unwrap().remove(0);
+        db.save(
+            &job2,
+            vec![Fact::lifecycle(EventKind::Merged, 125)],
+            Some((State::Merged, 125)),
+            true,
+            130,
+        )
+        .unwrap();
+        assert!(db.has_active_wake_outbox().unwrap());
+
+        let rows = db.outbox_list(None, None, 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        // Back off row 1 heavily so its next_attempt_at is AFTER row 2's next_attempt_at.
+        for attempt_at in [111, 115, 125, 140, 170] {
+            assert!(matches!(
+                db.prepare_outbox_attempt(rows[0].id, attempt_at, false)
+                    .unwrap(),
+                OutboxAttemptAction::Send(_)
+            ));
+            db.record_outbox_retryable(rows[0].id, "binary missing", attempt_at)
+                .unwrap();
+        }
+        assert!(matches!(
+            db.prepare_outbox_attempt(rows[1].id, 131, false).unwrap(),
+            OutboxAttemptAction::Send(_)
+        ));
+        db.record_outbox_retryable(rows[1].id, "binary missing", 131)
+            .unwrap();
+
+        // When both are due (or on drain), source `id` order is preserved (comment before merged).
+        let drained = db.due_outbox(500, false, 10).unwrap();
+        assert_eq!(
+            drained.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![rows[0].id, rows[1].id]
+        );
+        let forced = db.due_outbox(132, true, 10).unwrap();
+        assert_eq!(
+            forced.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![rows[0].id, rows[1].id]
+        );
+
+        // Updating wake config makes backed-off rows immediately due.
+        cfg.binary = "/fixed/agent-wake".into();
+        db.set_wake_config(&cfg, 180).unwrap();
+        assert_eq!(db.due_outbox(180, false, 10).unwrap().len(), 2);
+
+        // Disabling wake export or pausing clears active outbox liveness.
+        db.set_pause(true).unwrap();
+        assert!(!db.has_active_wake_outbox().unwrap());
+        db.set_pause(false).unwrap();
+        assert!(db.has_active_wake_outbox().unwrap());
+        cfg.enabled = false;
+        db.set_wake_config(&cfg, 181).unwrap();
+        assert!(!db.has_active_wake_outbox().unwrap());
+
+        // Expiry preserves BOTH the expiry reason and the prior failure diagnostic.
+        let day31 = 110 + 31 * DAY;
+        db.prune(day31).unwrap();
+        let expired = db
+            .outbox_list(Some(wake::OutboxStatus::Expired), None, 10)
+            .unwrap();
+        assert_eq!(expired.len(), 2);
+        for row in expired {
+            let err = row.last_error.as_deref().unwrap_or("");
+            assert!(err.contains("outbox retention exceeded"), "got {err}");
+            assert!(err.contains("binary missing"), "got {err}");
+        }
     }
 }

@@ -56,6 +56,22 @@ function killChildOrGroup(child: ChildProcess, signal: NodeJS.Signals = "SIGTERM
   try { child.kill(signal); } catch { /* Already exited. */ }
 }
 
+const syncSleepBuf = new Int32Array(new SharedArrayBuffer(4));
+
+function waitPidExitSync(pid: number | undefined, timeoutMs: number): boolean {
+  if (!pid || !Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return true;
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EPERM") return true;
+    }
+    Atomics.wait(syncSleepBuf, 0, 0, 5);
+  }
+  return false;
+}
+
 export function stopDaemonSync(binary: string, env: NodeJS.ProcessEnv, fallbackPid?: number) {
   let observedPid = fallbackPid;
   try {
@@ -66,9 +82,10 @@ export function stopDaemonSync(binary: string, env: NodeJS.ProcessEnv, fallbackP
   } catch { /* Proceed to stop/kill fallback. */ }
   try {
     execFileSync(binary, ["service", "stop", "--json"], { env, timeout: 1_500, stdio: "ignore" });
-    return;
+    if (waitPidExitSync(observedPid, 1_000)) return;
   } catch { /* Fall through to direct kill if graceful stop failed or timed out. */ }
   forceKillPid(observedPid, "SIGKILL");
+  waitPidExitSync(observedPid, 500);
 }
 export const iso = (at: number) => new Date(at * 1_000).toISOString();
 type Node = Record<string, unknown>;
@@ -184,9 +201,9 @@ export interface Delivery {
 }
 
 type FixtureContext = { after(fn: () => void | Promise<void>): void; diagnostic(message: string): void };
-type FixtureOptions = { binary?: string; baseEnv?: NodeJS.ProcessEnv };
+type FixtureOptions = { binary?: string; baseEnv?: NodeJS.ProcessEnv; initialAt?: number };
 
-export async function fixture(t: FixtureContext, { binary = cliPath, baseEnv = process.env }: FixtureOptions = {}) {
+export async function fixture(t: FixtureContext, { binary = cliPath, baseEnv = process.env, initialAt = epoch }: FixtureOptions = {}) {
   const dir = await mkdtemp("/tmp/apa-fixture-");
   const clock = join(dir, "clock");
   const targets = new Map<number, Target>();
@@ -199,7 +216,7 @@ export async function fixture(t: FixtureContext, { binary = cliPath, baseEnv = p
   const badMergeability = new Set<string>();
   const badCheckPage = new Set<string>();
   const badReview = new Set<string>();
-  let at = epoch;
+  let at = initialAt;
   let actor = "fixture-viewer";
   let unavailable = false;
   let throttle = false;

@@ -24,7 +24,8 @@ CREATE TABLE wake_outbox (
     wake_event_id TEXT,
     wake_canonical_sha256 TEXT,
     wake_effective_policy TEXT,
-    wake_duplicate INTEGER CHECK (wake_duplicate IS NULL OR wake_duplicate IN (0, 1))
+    wake_duplicate INTEGER CHECK (wake_duplicate IS NULL OR wake_duplicate IN (0, 1)),
+    wake_quarantine_reason TEXT
 );
 CREATE INDEX wake_outbox_due ON wake_outbox (next_attempt_at, id) WHERE status = 'pending';
 CREATE INDEX wake_outbox_consumer ON wake_outbox (consumer, delivery_id);

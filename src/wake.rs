@@ -77,10 +77,7 @@ impl WakeConfig {
         }
         validate_wake_profile(&self.profile)?;
         if let Some(name) = &self.as_producer {
-            ensure!(
-                !name.is_empty() && name.len() <= 128 && !contains_ascii_control(name),
-                "wake registered producer name must be 1..=128 bytes without control characters"
-            );
+            validate_wake_profile(name).context("invalid wake registered producer profile")?;
         }
         validate_producer_namespace(&self.producer_namespace)?;
         validate_consumer_prefix(&self.consumer_prefix)?;
@@ -162,6 +159,8 @@ pub struct OutboxEntry {
     pub wake_canonical_sha256: Option<String>,
     pub wake_effective_policy: Option<String>,
     pub wake_duplicate: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_quarantine_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -486,11 +485,14 @@ fn parse_wire_output(stdout: &[u8], stderr: &[u8], exited_ok: bool) -> PublishOu
         }
     };
 
-    if parsed.get("protocol_version").and_then(Value::as_u64) != Some(1) {
-        return PublishOutcome::Permanent {
-            code: "unsupported_protocol_version".into(),
-            message: "Agent Wake replied with an unsupported protocol_version".into(),
-        };
+    let protocol_version = parsed.get("protocol_version").and_then(Value::as_u64);
+    if protocol_version != Some(1) {
+        return PublishOutcome::Retryable(format!(
+            "unsupported_protocol_version: Agent Wake replied with unsupported protocol_version {}",
+            protocol_version
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "missing".into())
+        ));
     }
 
     if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -543,6 +545,8 @@ fn is_transient_error_code(code: &str) -> bool {
             | "service_instance_mismatch"
             | "lease_held_by_other"
             | "store_unreadable"
+            | "unsupported_protocol_version"
+            | "unsupported_schema_version"
     )
 }
 
@@ -642,6 +646,18 @@ mod tests {
             ..WakeConfig::default()
         };
         assert!(bad_profile.validate().is_err());
+
+        let bad_as_producer = WakeConfig {
+            as_producer: Some("../bad".into()),
+            ..WakeConfig::default()
+        };
+        assert!(bad_as_producer.validate().is_err());
+
+        let good_as_producer = WakeConfig {
+            as_producer: Some("pr-alerts-shadow".into()),
+            ..WakeConfig::default()
+        };
+        good_as_producer.validate().unwrap();
     }
 
     #[test]
@@ -722,6 +738,18 @@ mod tests {
         assert!(matches!(
             parse_wire_output(conflict, b"", false),
             PublishOutcome::Permanent { code, .. } if code == "idempotency_conflict"
+        ));
+
+        let proto_skew = br#"{"protocol_version":2,"ok":false,"error":{"code":"unsupported_protocol_version","retryable":false,"message":"v2 only"}}"#;
+        assert!(matches!(
+            parse_wire_output(proto_skew, b"", false),
+            PublishOutcome::Retryable(msg) if msg.contains("unsupported_protocol_version")
+        ));
+
+        let schema_skew = br#"{"protocol_version":1,"ok":false,"error":{"code":"unsupported_schema_version","retryable":false,"message":"upgrade binary"}}"#;
+        assert!(matches!(
+            parse_wire_output(schema_skew, b"", false),
+            PublishOutcome::Retryable(msg) if msg.contains("unsupported_schema_version")
         ));
     }
 

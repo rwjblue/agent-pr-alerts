@@ -305,9 +305,12 @@ enum WakeCommand {
         /// Target Agent Wake profile name (`--profile`).
         #[arg(long)]
         profile: Option<String>,
-        /// Producer namespace passed to `agent-wake --producer`.
-        #[arg(long)]
+        /// Producer namespace passed to `agent-wake --producer` (clears `--as-producer`).
+        #[arg(long, conflicts_with = "as_producer")]
         producer: Option<String>,
+        /// Registered producer profile passed to `agent-wake --as-producer`.
+        #[arg(long, conflicts_with = "producer")]
+        as_producer: Option<String>,
         /// Non-empty shadow recipient prefix (default `shadow:`) isolating shadow deliveries from active consumers.
         #[arg(long)]
         consumer_prefix: Option<String>,
@@ -323,6 +326,11 @@ enum WakeCommand {
     Drain {
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         delivery_id: Option<i64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rotate the persisted store incarnation token (for example after restoring an older backup).
+    RotateIncarnation {
         #[arg(long)]
         json: bool,
     },
@@ -868,6 +876,7 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                 state_dir,
                 profile,
                 producer,
+                as_producer,
                 consumer_prefix,
                 json,
             } => {
@@ -879,13 +888,20 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                     config.binary = binary;
                 }
                 if let Some(state_dir) = state_dir {
-                    config.state_dir = Some(state_dir.to_string_lossy().into_owned());
+                    let rendered = state_dir
+                        .to_str()
+                        .ok_or_else(|| anyhow::anyhow!("wake --state-dir must be valid UTF-8"))?;
+                    config.state_dir = Some(rendered.to_owned());
                 }
                 if let Some(profile) = profile {
                     config.profile = profile;
                 }
                 if let Some(producer) = producer {
+                    config.as_producer = None;
                     config.producer_namespace = producer;
+                }
+                if let Some(registered) = as_producer {
+                    config.as_producer = Some(registered);
                 }
                 if let Some(consumer_prefix) = consumer_prefix {
                     config.consumer_prefix = consumer_prefix;
@@ -926,6 +942,20 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                         report.retryable_failures,
                         report.permanent_failures,
                         report.pending_remaining
+                    ))?;
+                }
+            }
+            WakeCommand::RotateIncarnation { json } => {
+                let v = service::rotate_wake_incarnation(&p).await?;
+                if json {
+                    output(&v)?;
+                } else {
+                    let prev = v["previous_store_incarnation"].as_str().unwrap_or("");
+                    let next = v["store_incarnation"].as_str().unwrap_or("");
+                    text(&format!(
+                        "Rotated wake store incarnation from {} to {}.",
+                        safe(prev),
+                        safe(next)
                     ))?;
                 }
             }

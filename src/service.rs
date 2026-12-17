@@ -263,7 +263,36 @@ pub async fn configure_wake(paths: &Paths, config: WakeConfig) -> Result<Value> 
     }
     let db_path = managed::database(paths)?;
     let mut store = Store::open_managed(&db_path, protocol::generation())?;
-    let status = store.set_wake_config(&config)?;
+    let status = store.set_wake_config(&config, now())?;
+    drop(store);
+    drop(service);
+    drop(launch);
+    Ok(status)
+}
+
+/// Rotate the persisted `store_incarnation` token so subsequent newly created deliveries
+/// (for example after restoring an older v5 backup whose `deliveries` AUTOINCREMENT
+/// reissues prior IDs) get fresh idempotency keys and do not collide with prior receipts.
+/// Already-enqueued outbox rows keep their frozen idempotency keys.
+pub async fn rotate_wake_incarnation(paths: &Paths) -> Result<Value> {
+    let deadline = Instant::now() + managed::foreground_wait();
+    if let Ready::Serving(_) = managed::ensure_ready(paths, Start::Snapshot, deadline).await?
+        && let Some(val) = request(paths, Start::Never, Request::WakeRotateIncarnation).await?
+    {
+        return Ok(val);
+    }
+    let (launch, service) = acquire_offline_writer(paths, deadline).await?;
+    if managed::hello(paths).await?.is_some() {
+        drop(service);
+        drop(launch);
+        if let Some(val) = request(paths, Start::Never, Request::WakeRotateIncarnation).await? {
+            return Ok(val);
+        }
+        bail!("service stopped before rotating wake store incarnation");
+    }
+    let db_path = managed::database(paths)?;
+    let mut store = Store::open_managed(&db_path, protocol::generation())?;
+    let status = store.rotate_store_incarnation()?;
     drop(store);
     drop(service);
     drop(launch);
@@ -1023,7 +1052,7 @@ impl App {
                 Ok(json!({"stopped":true}))
             }
             Request::WakeConfigure { config } => {
-                let status = self.store()?.set_wake_config(&config)?;
+                let status = self.store()?.set_wake_config(&config, now())?;
                 if config.enabled {
                     self.wake_notify.notify_one();
                 }
@@ -1033,6 +1062,11 @@ impl App {
             Request::WakeDrain { delivery_id } => {
                 let report = self.drain_wake_outbox(delivery_id, true).await?;
                 Ok(serde_json::to_value(report)?)
+            }
+            Request::WakeRotateIncarnation => {
+                let status = self.store()?.rotate_store_incarnation()?;
+                self.changed();
+                Ok(status)
             }
             Request::Follow { .. } => bail!("follow requires a streaming connection"),
         }
@@ -1213,7 +1247,10 @@ async fn handle(app: Arc<App>, mut stream: UnixStream) -> Result<()> {
                 .await;
             }
         }
-        Request::Status | Request::Stop | Request::WakeConfigure { .. } => (),
+        Request::Status
+        | Request::Stop
+        | Request::WakeConfigure { .. }
+        | Request::WakeRotateIncarnation => (),
         _ if app.paused()? => {
             return protocol::send(
                 &mut stream,
@@ -1367,7 +1404,7 @@ async fn run_owned(
     if let Some(boot) = boot.take() {
         boot.finish(Startup::Ready { hello: app.hello() });
     }
-    drop(launch);
+    managed::release_launch_lock(launch, detached);
     let mut poll_done = false;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut idle_since = None;
@@ -1393,8 +1430,11 @@ async fn run_owned(
             _=term.recv()=>break Ok(()),
             _=int.recv()=>break Ok(()),
             _=tick.tick()=>{
-                match app.store().and_then(|db| db.active(None, now())) {
-                    Ok(0)
+                match app
+                    .store()
+                    .and_then(|db| Ok((db.active(None, now())?, db.has_active_wake_outbox()?)))
+                {
+                    Ok((0, false))
                         if app.in_flight.load(Ordering::Relaxed) == 0
                             && app.wake_drain_lock.try_lock().is_ok() =>
                     {
@@ -1455,6 +1495,7 @@ async fn dispatch(
             | Request::Stop
             | Request::WakeConfigure { .. }
             | Request::WakeDrain { .. }
+            | Request::WakeRotateIncarnation
     );
     let resume = matches!(
         request,
@@ -1490,7 +1531,9 @@ async fn dispatch(
         ensure!(
             !matches!(
                 envelope.request,
-                Request::WakeConfigure { .. } | Request::WakeDrain { .. }
+                Request::WakeConfigure { .. }
+                    | Request::WakeDrain { .. }
+                    | Request::WakeRotateIncarnation
             ) || hello.schema >= wake::SCHEMA,
             "serving daemon does not support wake outbox export; request was not sent"
         );

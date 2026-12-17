@@ -161,6 +161,7 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery_id: Option<i64>,
     },
+    WakeRotateIncarnation,
 }
 
 #[derive(Serialize, Deserialize)]
