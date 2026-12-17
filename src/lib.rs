@@ -10,3 +10,4 @@ pub mod protocol;
 pub mod script;
 pub mod service;
 pub mod store;
+pub mod wake;

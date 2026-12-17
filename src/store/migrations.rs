@@ -31,7 +31,27 @@ const STEPS: &[Step] = &[
     Step::sql(include_str!("../../migrations/0002_managed_baseline.sql")),
     Step::sql(include_str!("../../migrations/0003_script_watches.sql")),
     Step::sql(include_str!("../../migrations/0004_watch_inactivity.sql")),
+    Step {
+        sql: include_str!("../../migrations/0005_wake_outbox.sql"),
+        data: Some(seed_wake_outbox_state),
+    },
 ];
+
+fn seed_wake_outbox_state(tx: &Transaction<'_>) -> HookResult {
+    let incarnation =
+        crate::wake::new_store_incarnation().map_err(|err| HookError::Hook(format!("{err:#}")))?;
+    tx.execute(
+        "INSERT OR IGNORE INTO metadata(key, value) VALUES ('store_incarnation', ?1)",
+        [incarnation],
+    )?;
+    tx.execute(
+        "UPDATE wake_authority
+         SET freshness_watermark_delivery_id = COALESCE((SELECT MAX(id) FROM deliveries), 0)
+         WHERE id = 1",
+        [],
+    )?;
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct Control {
@@ -130,6 +150,43 @@ fn check_schema(db: &Connection, schema: i64) -> Result<()> {
     if schema >= 4 {
         db.prepare("SELECT renew_on_activity FROM watches WHERE 0")
             .context("watch database is missing the inactivity policy column")?;
+    }
+    if schema >= crate::wake::SCHEMA {
+        db.prepare(
+            "SELECT o.id,o.delivery_id,o.watch_id,o.event_id,o.consumer,o.wake_consumer,
+            o.idempotency_key,o.requested_policy,o.payload,o.status,o.attempts,o.next_attempt_at,
+            o.created_at,o.updated_at,o.settled_at,o.last_error,o.wake_store_incarnation_id,
+            o.wake_delivery_id,o.wake_event_id,o.wake_canonical_sha256,o.wake_effective_policy,
+            o.wake_duplicate,a.id,a.authority,a.authority_epoch,a.freshness_watermark_delivery_id,
+            a.min_cutover_generation
+            FROM wake_outbox o, wake_authority a WHERE 0",
+        )
+        .context("watch database is missing wake outbox tables or columns")?;
+        let wake_indexes: i64 = db.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND name IN
+            ('wake_outbox_due','wake_outbox_consumer','wake_outbox_retention')",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            wake_indexes == 3,
+            "watch database is missing required wake outbox indexes"
+        );
+        let valid_authority: bool = db.query_row(
+            "SELECT COUNT(*)=1 AND COALESCE(MIN(id=1 AND authority='alerts' AND authority_epoch>=1 AND freshness_watermark_delivery_id>=0 AND min_cutover_generation>=0),0) FROM wake_authority",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(valid_authority, "invalid wake_authority record");
+        let has_incarnation: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE key='store_incarnation' AND length(value)>0)",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            has_incarnation,
+            "watch database is missing persisted store_incarnation"
+        );
     }
     // Preparing the query checks the required tables and columns without
     // scanning inbox/watch data. Full FK checks are for migrations/backups.
@@ -609,5 +666,63 @@ mod tests {
         copy.execute("INSERT INTO sample DEFAULT VALUES", [])
             .unwrap();
         assert_eq!(copy.last_insert_rowid(), 3);
+    }
+
+    #[test]
+    fn upgrade_from_schema_four_seeds_wake_authority_without_backfilling_old_deliveries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("watch.sqlite3");
+        let db = open_with(&path, 10, &STEPS[..4]).unwrap();
+        assert_eq!(version(&db).unwrap(), 4);
+        db.execute(
+            "INSERT INTO targets(id,target,generation,poll) VALUES('I_1','{}',1,'{}')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO watches(target_id,consumer,registered,expires,until_rule,groups) VALUES('I_1','local',100,200,'terminal','[]')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO events(target_id,key,observed,fact) VALUES('I_1','k1',111,'{}')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO deliveries(watch_id,event_id,consumer) VALUES(1,1,'local')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let upgraded = open(&path, 11).unwrap();
+        assert_eq!(version(&upgraded).unwrap(), SCHEMA);
+        let inc: String = upgraded
+            .query_row(
+                "SELECT value FROM metadata WHERE key='store_incarnation'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(inc.starts_with("alerts_"));
+        let (authority, epoch, watermark, min_gen): (String, i64, i64, i64) = upgraded
+            .query_row(
+                "SELECT authority, authority_epoch, freshness_watermark_delivery_id, min_cutover_generation FROM wake_authority WHERE id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(authority, "alerts");
+        assert_eq!(epoch, 1);
+        assert_eq!(watermark, 1);
+        assert_eq!(min_gen, 0);
+        let outbox_rows: i64 = upgraded
+            .query_row("SELECT COUNT(*) FROM wake_outbox", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            outbox_rows, 0,
+            "migration must not retro-backfill pre-existing deliveries"
+        );
     }
 }

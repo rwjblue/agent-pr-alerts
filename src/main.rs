@@ -3,6 +3,7 @@ use agent_pr_alerts::{
     protocol::{self, Frame, Request},
     script,
     service::{self, Paths, Start},
+    wake::{OutboxEntry, OutboxStatus, WakeConfig},
 };
 use anyhow::{Result, bail, ensure};
 use clap::{
@@ -65,6 +66,11 @@ enum AlertsAction {
     Service {
         #[command(subcommand)]
         command: ServiceCommand,
+    },
+    /// Configure, inspect, or drain the durable non-waking Agent Wake shadow outbox.
+    Wake {
+        #[command(subcommand)]
+        command: WakeCommand,
     },
     /// Show polling coverage, GitHub quota, and local service diagnostics.
     Doctor {
@@ -248,6 +254,80 @@ enum ServiceCommand {
     },
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum WakeStatusFilter {
+    Pending,
+    Delivered,
+    Skipped,
+    Expired,
+    #[value(name = "failed_permanent")]
+    FailedPermanent,
+}
+
+impl From<WakeStatusFilter> for OutboxStatus {
+    fn from(value: WakeStatusFilter) -> Self {
+        match value {
+            WakeStatusFilter::Pending => OutboxStatus::Pending,
+            WakeStatusFilter::Delivered => OutboxStatus::Delivered,
+            WakeStatusFilter::Skipped => OutboxStatus::Skipped,
+            WakeStatusFilter::Expired => OutboxStatus::Expired,
+            WakeStatusFilter::FailedPermanent => OutboxStatus::FailedPermanent,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum WakeCommand {
+    /// Show Wake shadow export configuration, authority epoch, and outbox counts without starting the service.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect durable Wake outbox rows without starting the service.
+    Outbox {
+        #[arg(long, value_enum)]
+        status: Option<WakeStatusFilter>,
+        #[arg(long)]
+        consumer: Option<String>,
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable durable non-waking (`inbox_only`) shadow export into a separate Agent Wake store.
+    Enable {
+        /// Path or executable name of the `agent-wake` CLI binary.
+        #[arg(long)]
+        binary: Option<String>,
+        /// Optional explicit Agent Wake state directory (`--state-dir`).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Target Agent Wake profile name (`--profile`).
+        #[arg(long)]
+        profile: Option<String>,
+        /// Producer namespace passed to `agent-wake --producer`.
+        #[arg(long)]
+        producer: Option<String>,
+        /// Non-empty shadow recipient prefix (default `shadow:`) isolating shadow deliveries from active consumers.
+        #[arg(long)]
+        consumer_prefix: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reversibly disable Wake shadow export while preserving local Alerts delivery and existing outbox rows.
+    Disable {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Drain due Wake outbox entries immediately (or replay one `--delivery-id` idempotently).
+    Drain {
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        delivery_id: Option<i64>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
     match execute(Cli::parse()).await {
@@ -387,6 +467,26 @@ fn event_line(e: &Delivery) -> String {
         e.kind.label(),
         hint.map(|s| format!(" ({s})")).unwrap_or_default()
     )
+}
+
+fn outbox_line(entry: &OutboxEntry) -> String {
+    let mut line = format!(
+        "outbox#{} delivery#{} [{}] {} -> {} (attempts: {}, policy: {})",
+        entry.id,
+        entry.delivery_id,
+        entry.status.as_str(),
+        safe(&entry.consumer),
+        safe(&entry.wake_consumer),
+        entry.attempts,
+        safe(&entry.requested_policy),
+    );
+    if let Some(wake_id) = entry.wake_delivery_id {
+        line.push_str(&format!("; wake_delivery#{wake_id}"));
+    }
+    if let Some(err) = &entry.last_error {
+        line.push_str(&format!("; last: {}", safe(err)));
+    }
+    line
 }
 
 async fn required(paths: &Paths, start: Start, req: Request) -> Result<Value> {
@@ -734,6 +834,102 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                 })?;
             }
         }
+        AlertsAction::Wake { command } => match command {
+            WakeCommand::Status { json } => {
+                let v = service::wake_status(&p)?;
+                if json {
+                    output(&v)?;
+                } else {
+                    for line in serde_json::to_string_pretty(&v)?.lines() {
+                        text(&safe(line))?;
+                    }
+                }
+            }
+            WakeCommand::Outbox {
+                status,
+                consumer,
+                limit,
+                json,
+            } => {
+                let items =
+                    service::wake_outbox(&p, status.map(Into::into), consumer.as_deref(), limit)?;
+                if json {
+                    output(&serde_json::to_value(&items)?)?;
+                } else if items.is_empty() {
+                    text("No matching wake outbox entries.")?;
+                } else {
+                    for entry in &items {
+                        text(&outbox_line(entry))?;
+                    }
+                }
+            }
+            WakeCommand::Enable {
+                binary,
+                state_dir,
+                profile,
+                producer,
+                consumer_prefix,
+                json,
+            } => {
+                let current = service::wake_status(&p)?;
+                let mut config: WakeConfig =
+                    serde_json::from_value(current["config"].clone()).unwrap_or_default();
+                config.enabled = true;
+                if let Some(binary) = binary {
+                    config.binary = binary;
+                }
+                if let Some(state_dir) = state_dir {
+                    config.state_dir = Some(state_dir.to_string_lossy().into_owned());
+                }
+                if let Some(profile) = profile {
+                    config.profile = profile;
+                }
+                if let Some(producer) = producer {
+                    config.producer_namespace = producer;
+                }
+                if let Some(consumer_prefix) = consumer_prefix {
+                    config.consumer_prefix = consumer_prefix;
+                }
+                let v = service::configure_wake(&p, config).await?;
+                if json {
+                    output(&v)?;
+                } else {
+                    text("Wake shadow export enabled (policy ceiling: inbox_only).")?;
+                }
+            }
+            WakeCommand::Disable { json } => {
+                let current = service::wake_status(&p)?;
+                let mut config: WakeConfig =
+                    serde_json::from_value(current["config"].clone()).unwrap_or_default();
+                config.enabled = false;
+                let v = service::configure_wake(&p, config).await?;
+                if json {
+                    output(&v)?;
+                } else {
+                    text(
+                        "Wake shadow export disabled; Alerts local delivery remains authoritative.",
+                    )?;
+                }
+            }
+            WakeCommand::Drain { delivery_id, json } => {
+                let report = service::drain_wake(&p, delivery_id).await?;
+                if json {
+                    output(&serde_json::to_value(&report)?)?;
+                } else {
+                    text(&format!(
+                        "Attempted {}, delivered {} (duplicates {}), skipped {}, expired {}, retryable {}, permanent {}, pending remaining {}.",
+                        report.attempted,
+                        report.delivered,
+                        report.duplicates,
+                        report.skipped,
+                        report.expired,
+                        report.retryable_failures,
+                        report.permanent_failures,
+                        report.pending_remaining
+                    ))?;
+                }
+            }
+        },
         AlertsAction::Doctor {
             state_dir_only: true,
             ..

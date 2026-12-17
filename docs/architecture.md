@@ -89,6 +89,7 @@ The bootstrap `hello` is separate from application RPC. A normal call sends `hel
 | `service start` | Ensure-ready gate + instance-bound application `resume` | Ensures a compatible daemon, applies explicit pause removal, and confirms readiness. |
 | `service stop` | `stop` on existing service only | Persists **user** pause and stops polling; watches/ACKs remain. Does not spawn. Not the same as `prepare_upgrade`. |
 | `service run` | No application RPC | Debug foreground start takes both ownership locks and serves the socket if no service is running. Internal detached invocation starts the elected replacement daemon, not a separate public path. |
+| `wake status`, `wake outbox`, `wake enable`, `wake disable`, `wake drain` | Read-only SQLite or `wake_configure` / `wake_drain` | Configures, inspects, or drains the durable non-waking (`inbox_only`) shadow outbox into a separate Agent Wake store. See [Agent Wake durable shadow outbox](wake-export.md). |
 | `skill show`, `skill install`, `--help`, `--version` | None | Bundled text, local skill files or binary metadata only. |
 | Pi slash commands/tools and auto-watch | CLI commands above with `--consumer pi:<saved-session-id>` | Watch/unwatch/list/ack go to their CLI equivalents. Inbox UI reads `inbox`, then `show`, then `ack` only on confirmation. PR auto-watch is on by default, with a launch default override and a saved-chat preference. Only recognized successful creation tool results qualify, including nested results. Wake refresh uses `snapshot`. No second daemon control implementation in Pi. |
 

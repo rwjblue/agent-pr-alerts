@@ -1,12 +1,31 @@
-use crate::model::*;
-use anyhow::{Context, Result, ensure};
+use crate::{
+    model::*,
+    wake::{self, OutboxCounts, OutboxEntry, OutboxStatus, WakeAuthority, WakeConfig, WakeReceipt},
+};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
 use serde::de::DeserializeOwned;
+use serde_json::{Value, json as json_value};
 use std::path::Path;
 
 pub mod migrations;
 
 pub struct Store(Connection);
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SaveOutcome {
+    pub scripts: Vec<i64>,
+    pub wake_enqueued: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum OutboxAttemptAction {
+    Send(OutboxEntry),
+    Skipped { entry: OutboxEntry, reason: String },
+    Expired { entry: OutboxEntry, reason: String },
+    AlreadySettled(OutboxEntry),
+    NotFound,
+}
 
 pub struct Subscription<'a> {
     pub consumer: &'a str,
@@ -102,6 +121,134 @@ fn delivery(row: &Row<'_>) -> rusqlite::Result<(Delivery, Option<String>)> {
     ))
 }
 
+const OUTBOX: &str = "SELECT id,delivery_id,watch_id,event_id,consumer,wake_consumer,idempotency_key,requested_policy,payload,status,attempts,next_attempt_at,created_at,updated_at,settled_at,last_error,wake_store_incarnation_id,wake_delivery_id,wake_event_id,wake_canonical_sha256,wake_effective_policy,wake_duplicate FROM wake_outbox";
+
+fn outbox_entry(row: &Row<'_>) -> rusqlite::Result<OutboxEntry> {
+    let status_text: String = row.get(9)?;
+    let status = OutboxStatus::from_sql(&status_text)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(9, Type::Text, e.into()))?;
+    Ok(OutboxEntry {
+        id: row.get(0)?,
+        delivery_id: row.get(1)?,
+        watch_id: row.get(2)?,
+        event_id: row.get(3)?,
+        consumer: row.get(4)?,
+        wake_consumer: row.get(5)?,
+        idempotency_key: row.get(6)?,
+        requested_policy: row.get(7)?,
+        payload: json(row, 8)?,
+        status,
+        attempts: row.get(10)?,
+        next_attempt_at: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+        settled_at: row.get(14)?,
+        last_error: row.get(15)?,
+        wake_store_incarnation_id: row.get(16)?,
+        wake_delivery_id: row.get(17)?,
+        wake_event_id: row.get(18)?,
+        wake_canonical_sha256: row.get(19)?,
+        wake_effective_policy: row.get(20)?,
+        wake_duplicate: row.get::<_, Option<i64>>(21)?.map(|v| v != 0),
+    })
+}
+
+fn store_incarnation_from(db: &Connection) -> Result<String> {
+    db.query_row(
+        "SELECT value FROM metadata WHERE key='store_incarnation'",
+        [],
+        |r| r.get(0),
+    )
+    .context("missing persisted store_incarnation")
+}
+
+fn wake_config_from(db: &Connection) -> Result<WakeConfig> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT value FROM metadata WHERE key='wake_export_config'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match raw {
+        Some(text) => {
+            let cfg: WakeConfig =
+                serde_json::from_str(&text).context("parse saved wake_export_config")?;
+            cfg.validate()?;
+            Ok(cfg)
+        }
+        None => Ok(WakeConfig::default()),
+    }
+}
+
+fn wake_authority_from(db: &Connection) -> Result<WakeAuthority> {
+    db.query_row(
+        "SELECT authority, authority_epoch, freshness_watermark_delivery_id, min_cutover_generation
+         FROM wake_authority WHERE id=1",
+        [],
+        |r| {
+            Ok(WakeAuthority {
+                authority: r.get(0)?,
+                authority_epoch: r.get(1)?,
+                freshness_watermark_delivery_id: r.get(2)?,
+                min_cutover_generation: r.get(3)?,
+            })
+        },
+    )
+    .context("read wake_authority record")
+}
+
+fn outbox_counts_from(db: &Connection) -> Result<OutboxCounts> {
+    let mut stmt = db.prepare("SELECT status, COUNT(*) FROM wake_outbox GROUP BY status")?;
+    let mut counts = OutboxCounts::default();
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    for row in rows {
+        let (status, count) = row?;
+        match status.as_str() {
+            "pending" => counts.pending = count,
+            "delivered" => counts.delivered = count,
+            "skipped" => counts.skipped = count,
+            "expired" => counts.expired = count,
+            "failed_permanent" => counts.failed_permanent = count,
+            _ => {}
+        }
+    }
+    Ok(counts)
+}
+
+fn outbox_list_from(
+    db: &Connection,
+    status: Option<OutboxStatus>,
+    to: Option<&str>,
+    limit: u32,
+) -> Result<Vec<OutboxEntry>> {
+    if let Some(to) = to {
+        consumer(to)?;
+    }
+    let status_str = status.map(OutboxStatus::as_str);
+    let mut stmt = db.prepare(&format!(
+        "{OUTBOX} WHERE (?1 IS NULL OR status=?1) AND (?2 IS NULL OR consumer=?2) ORDER BY id ASC LIMIT ?3"
+    ))?;
+    Ok(stmt
+        .query_map(params![status_str, to, limit.clamp(1, 100)], outbox_entry)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn wake_status_from(db: &Connection) -> Result<Value> {
+    let config = wake_config_from(db)?;
+    let authority = wake_authority_from(db)?;
+    let store_incarnation = store_incarnation_from(db)?;
+    let counts = outbox_counts_from(db)?;
+    Ok(json_value!({
+        "enabled": config.enabled,
+        "policy_ceiling": wake::HARD_POLICY,
+        "store_incarnation": store_incarnation,
+        "config": config,
+        "authority": authority,
+        "counts": counts,
+    }))
+}
+
 impl Store {
     #[cfg(test)]
     pub fn open(path: &Path) -> Result<Self> {
@@ -153,6 +300,343 @@ impl Store {
         Self(db).snapshot(to, at, after)
     }
 
+    pub(crate) fn read_wake_status(db: Connection) -> Result<Option<Value>> {
+        let tx = db.unchecked_transaction()?;
+        let status = if migrations::inspect(&tx, i64::MAX)?.is_some()
+            && migrations::version(&tx)? >= wake::SCHEMA
+        {
+            Some(wake_status_from(&tx)?)
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(status)
+    }
+
+    pub(crate) fn read_wake_outbox(
+        db: Connection,
+        status: Option<OutboxStatus>,
+        to: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<OutboxEntry>> {
+        let tx = db.unchecked_transaction()?;
+        let rows = if migrations::inspect(&tx, i64::MAX)?.is_some()
+            && migrations::version(&tx)? >= wake::SCHEMA
+        {
+            outbox_list_from(&tx, status, to, limit)?
+        } else {
+            Vec::new()
+        };
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    pub fn store_incarnation(&self) -> Result<String> {
+        store_incarnation_from(&self.0)
+    }
+
+    pub fn rotate_store_incarnation(&mut self) -> Result<String> {
+        let next = wake::new_store_incarnation()?;
+        let tx = self.0.transaction()?;
+        tx.execute(
+            "INSERT INTO metadata(key, value) VALUES ('store_incarnation', ?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [&next],
+        )?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    pub fn wake_config(&self) -> Result<WakeConfig> {
+        wake_config_from(&self.0)
+    }
+
+    pub fn wake_authority(&self) -> Result<WakeAuthority> {
+        wake_authority_from(&self.0)
+    }
+
+    pub fn wake_status(&self) -> Result<Value> {
+        wake_status_from(&self.0)
+    }
+
+    pub fn outbox_counts(&self) -> Result<OutboxCounts> {
+        outbox_counts_from(&self.0)
+    }
+
+    pub fn outbox_list(
+        &self,
+        status: Option<OutboxStatus>,
+        to: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<OutboxEntry>> {
+        outbox_list_from(&self.0, status, to, limit)
+    }
+
+    pub fn set_wake_config(&mut self, config: &WakeConfig) -> Result<Value> {
+        config.validate()?;
+        let tx = self.0.transaction()?;
+        let prior = wake_config_from(&tx)?;
+        tx.execute(
+            "INSERT INTO metadata(key, value) VALUES ('wake_export_config', ?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [serde_json::to_string(config)?],
+        )?;
+        if !prior.enabled && config.enabled {
+            // Freeze a producer-side freshness watermark on enablement so pre-existing
+            // historical deliveries are never retroactively treated as fresh wakes.
+            tx.execute(
+                "UPDATE wake_authority
+                 SET freshness_watermark_delivery_id = MAX(
+                     freshness_watermark_delivery_id,
+                     COALESCE((SELECT MAX(id) FROM deliveries), 0)
+                 )
+                 WHERE id = 1",
+                [],
+            )?;
+        }
+        let status = wake_status_from(&tx)?;
+        tx.commit()?;
+        Ok(status)
+    }
+
+    pub fn due_outbox(
+        &self,
+        at: i64,
+        ignore_backoff: bool,
+        limit: u32,
+    ) -> Result<Vec<OutboxEntry>> {
+        let mut stmt = self.0.prepare(&format!(
+            "{OUTBOX} WHERE status='pending' AND (?1 OR next_attempt_at<=?2) ORDER BY next_attempt_at ASC, id ASC LIMIT ?3"
+        ))?;
+        Ok(stmt
+            .query_map(
+                params![ignore_backoff, at, limit.clamp(1, 100)],
+                outbox_entry,
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn next_outbox_due(&self) -> Result<Option<i64>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT MIN(next_attempt_at) FROM wake_outbox WHERE status='pending'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn outbox_by_delivery(&self, delivery_id: i64) -> Result<Option<OutboxEntry>> {
+        Ok(self
+            .0
+            .query_row(
+                &format!("{OUTBOX} WHERE delivery_id=?1"),
+                [delivery_id],
+                outbox_entry,
+            )
+            .optional()?)
+    }
+
+    /// Atomically evaluate pre-export ACK / removed-watch / outage-expiry gates and record
+    /// an export attempt before spawning `agent-wake` outside the SQLite lock.
+    pub fn prepare_outbox_attempt(
+        &mut self,
+        outbox_id: i64,
+        at: i64,
+        force_republish: bool,
+    ) -> Result<OutboxAttemptAction> {
+        let tx = self.0.transaction()?;
+        let Some(entry) = tx
+            .query_row(&format!("{OUTBOX} WHERE id=?1"), [outbox_id], outbox_entry)
+            .optional()?
+        else {
+            return Ok(OutboxAttemptAction::NotFound);
+        };
+        if !force_republish {
+            if entry.status != OutboxStatus::Pending {
+                tx.commit()?;
+                return Ok(OutboxAttemptAction::AlreadySettled(entry));
+            }
+            if entry.created_at < at - wake::OUTBOX_MAX_AGE {
+                let reason = "outbox retention exceeded before Agent Wake accepted delivery";
+                tx.execute(
+                    "UPDATE wake_outbox
+                     SET status='expired', settled_at=?2, updated_at=?2, last_error=COALESCE(last_error, ?3)
+                     WHERE id=?1",
+                    params![outbox_id, at, reason],
+                )?;
+                let updated =
+                    tx.query_row(&format!("{OUTBOX} WHERE id=?1"), [outbox_id], outbox_entry)?;
+                tx.commit()?;
+                return Ok(OutboxAttemptAction::Expired {
+                    entry: updated,
+                    reason: reason.into(),
+                });
+            }
+            // Only skip on pre-export ACK or explicit watch removal when no prior
+            // attempt could have reached Agent Wake (attempts == 0). If attempts > 0,
+            // a prior send may have committed in Wake before a crash/lost reply, so
+            // retry idempotently with the same key to reconcile the durable receipt.
+            if entry.attempts == 0 {
+                let live: Option<(Option<i64>, Option<String>)> = tx
+                    .query_row(
+                        "SELECT d.acked, w.reason FROM deliveries d JOIN watches w ON w.id=d.watch_id WHERE d.id=?1",
+                        [entry.delivery_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                match live {
+                    None => {
+                        let reason = "source delivery expired before export";
+                        tx.execute(
+                            "UPDATE wake_outbox SET status='expired', settled_at=?2, updated_at=?2, last_error=?3 WHERE id=?1",
+                            params![outbox_id, at, reason],
+                        )?;
+                        let updated = tx.query_row(
+                            &format!("{OUTBOX} WHERE id=?1"),
+                            [outbox_id],
+                            outbox_entry,
+                        )?;
+                        tx.commit()?;
+                        return Ok(OutboxAttemptAction::Expired {
+                            entry: updated,
+                            reason: reason.into(),
+                        });
+                    }
+                    Some((Some(_), _)) => {
+                        let reason = "delivery acknowledged before export";
+                        tx.execute(
+                            "UPDATE wake_outbox SET status='skipped', settled_at=?2, updated_at=?2, last_error=?3 WHERE id=?1",
+                            params![outbox_id, at, reason],
+                        )?;
+                        let updated = tx.query_row(
+                            &format!("{OUTBOX} WHERE id=?1"),
+                            [outbox_id],
+                            outbox_entry,
+                        )?;
+                        tx.commit()?;
+                        return Ok(OutboxAttemptAction::Skipped {
+                            entry: updated,
+                            reason: reason.into(),
+                        });
+                    }
+                    Some((None, Some(reason))) if reason == "removed" => {
+                        let note = "watch removed before export";
+                        tx.execute(
+                            "UPDATE wake_outbox SET status='skipped', settled_at=?2, updated_at=?2, last_error=?3 WHERE id=?1",
+                            params![outbox_id, at, note],
+                        )?;
+                        let updated = tx.query_row(
+                            &format!("{OUTBOX} WHERE id=?1"),
+                            [outbox_id],
+                            outbox_entry,
+                        )?;
+                        tx.commit()?;
+                        return Ok(OutboxAttemptAction::Skipped {
+                            entry: updated,
+                            reason: note.into(),
+                        });
+                    }
+                    Some((None, _)) => {}
+                }
+            }
+        }
+        let next_attempts = entry.attempts + 1;
+        let next_retry = at + wake::backoff_seconds(next_attempts);
+        if entry.status == OutboxStatus::Pending {
+            tx.execute(
+                "UPDATE wake_outbox SET attempts=?2, next_attempt_at=?3, updated_at=?4 WHERE id=?1",
+                params![outbox_id, next_attempts, next_retry, at],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE wake_outbox SET attempts=?2, updated_at=?3 WHERE id=?1",
+                params![outbox_id, next_attempts, at],
+            )?;
+        }
+        let updated = tx.query_row(&format!("{OUTBOX} WHERE id=?1"), [outbox_id], outbox_entry)?;
+        tx.commit()?;
+        Ok(OutboxAttemptAction::Send(updated))
+    }
+
+    /// Record durable acceptance from Agent Wake without modifying `deliveries.acked`.
+    pub fn record_outbox_delivered(
+        &mut self,
+        outbox_id: i64,
+        receipt: &WakeReceipt,
+        at: i64,
+    ) -> Result<OutboxEntry> {
+        let tx = self.0.transaction()?;
+        tx.execute(
+            "UPDATE wake_outbox
+             SET status='delivered',
+                 settled_at=COALESCE(settled_at, ?2),
+                 updated_at=?2,
+                 last_error=NULL,
+                 wake_store_incarnation_id=?3,
+                 wake_delivery_id=?4,
+                 wake_event_id=?5,
+                 wake_canonical_sha256=?6,
+                 wake_effective_policy=?7,
+                 wake_duplicate=?8
+             WHERE id=?1",
+            params![
+                outbox_id,
+                at,
+                receipt.store_incarnation_id,
+                receipt.delivery_id,
+                receipt.event_id,
+                receipt.canonical_sha256,
+                receipt.effective_policy,
+                i64::from(receipt.duplicate),
+            ],
+        )?;
+        let updated = tx.query_row(&format!("{OUTBOX} WHERE id=?1"), [outbox_id], outbox_entry)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn record_outbox_retryable(&mut self, outbox_id: i64, error: &str, at: i64) -> Result<()> {
+        let tx = self.0.transaction()?;
+        let attempts: Option<i64> = tx
+            .query_row(
+                "SELECT attempts FROM wake_outbox WHERE id=?1 AND status='pending'",
+                [outbox_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(attempts) = attempts {
+            let next_retry = at + wake::backoff_seconds(attempts);
+            tx.execute(
+                "UPDATE wake_outbox
+                 SET last_error=?2, updated_at=?3, next_attempt_at=?4
+                 WHERE id=?1 AND status='pending'",
+                params![outbox_id, error, at, next_retry],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_outbox_permanent_failure(
+        &mut self,
+        outbox_id: i64,
+        error: &str,
+        at: i64,
+    ) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute(
+            "UPDATE wake_outbox
+             SET status='failed_permanent', settled_at=?2, updated_at=?2, last_error=?3
+             WHERE id=?1 AND status='pending'",
+            params![outbox_id, at, error],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn bind_actor(&mut self, actor: &str) -> Result<()> {
         let tx = self.0.transaction()?;
         tx.execute(
@@ -181,13 +665,40 @@ impl Store {
 
     pub fn prune(&mut self, at: i64) -> Result<()> {
         let tx = self.0.transaction()?;
+        let outbox_expire_cutoff = at - wake::OUTBOX_MAX_AGE;
+        tx.execute(
+            "UPDATE wake_outbox
+             SET status='expired',
+                 settled_at=?1,
+                 updated_at=?1,
+                 last_error=COALESCE(last_error, 'outbox retention exceeded before Agent Wake accepted delivery')
+             WHERE status='pending' AND created_at<?2",
+            params![at, outbox_expire_cutoff],
+        )?;
         let cutoff = at - DELIVERY_RETENTION;
-        tx.execute("DELETE FROM events WHERE observed<?1", [cutoff])?;
+        // Protect source events (and their cascaded deliveries, watches, and targets)
+        // from the 7-day prune while an unsettled Wake outbox entry still references them.
+        tx.execute(
+            "DELETE FROM events
+             WHERE observed<?1
+               AND id NOT IN (
+                   SELECT d.event_id
+                   FROM deliveries d
+                   JOIN wake_outbox o ON o.delivery_id=d.id
+                   WHERE o.status='pending'
+               )",
+            [cutoff],
+        )?;
         tx.execute(
             "DELETE FROM watches WHERE ended<?1 AND id NOT IN (SELECT watch_id FROM deliveries)",
             [cutoff],
         )?;
         tx.execute("DELETE FROM targets WHERE id NOT IN (SELECT target_id FROM watches) AND id NOT IN (SELECT target_id FROM events)", [])?;
+        let settled_cutoff = at - wake::OUTBOX_RETENTION;
+        tx.execute(
+            "DELETE FROM wake_outbox WHERE status!='pending' AND settled_at IS NOT NULL AND settled_at<?1",
+            [settled_cutoff],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -436,14 +947,26 @@ impl Store {
 
     pub fn show(&self, id: i64, to: &str) -> Result<(Delivery, Option<String>)> {
         consumer(to)?;
-        self.0
+        if let Some(found) = self
+            .0
             .query_row(
                 &format!("{DELIVERY} WHERE d.id=?1 AND d.consumer=?2"),
                 params![id, to],
                 delivery,
             )
             .optional()?
-            .context("delivery not found for this consumer")
+        {
+            return Ok(found);
+        }
+        let expired: bool = self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM wake_outbox WHERE delivery_id=?1 AND consumer=?2)",
+            params![id, to],
+            |r| r.get(0),
+        )?;
+        if expired {
+            bail!("delivery not found for this consumer (expired after local retention)");
+        }
+        bail!("delivery not found for this consumer")
     }
 
     pub fn ack(&self, ids: &[i64], to: &str, at: i64) -> Result<()> {
@@ -504,7 +1027,7 @@ impl Store {
         terminal_state: Option<(State, i64)>,
         finish_sweep: bool,
         at: i64,
-    ) -> Result<Vec<i64>> {
+    ) -> Result<SaveOutcome> {
         self.expire(at)?;
         let tx = self.0.transaction()?;
         if !tx.query_row(
@@ -512,31 +1035,39 @@ impl Store {
             params![job.target.id, job.generation],
             |row| row.get::<_, bool>(0),
         )? {
-            return Ok(vec![]);
+            return Ok(SaveOutcome::default());
         }
+        let wake_config = wake_config_from(&tx)?;
+        let store_incarnation = if wake_config.enabled {
+            Some(store_incarnation_from(&tx)?)
+        } else {
+            None
+        };
         let mut scripts = Vec::new();
+        let mut wake_enqueued = 0usize;
         let mut start_final_sweep = false;
         // On the same provider timestamp, order content before a terminal state change.
         facts.sort_by_key(|f| (f.source_at.unwrap_or(at), f.kind.terminal().is_some()));
         let items = {
-            let mut stmt = tx.prepare("SELECT id,registered,expires,until_rule,groups,cutoff,script IS NOT NULL,renew_on_activity FROM watches WHERE target_id=?1 AND ended IS NULL ORDER BY id")?;
+            let mut stmt = tx.prepare("SELECT id,consumer,registered,expires,until_rule,groups,cutoff,script IS NOT NULL,renew_on_activity FROM watches WHERE target_id=?1 AND ended IS NULL ORDER BY id")?;
             stmt.query_map([&job.target.id], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
-                    json::<Until>(r, 3)?,
-                    json::<Vec<Group>>(r, 4)?,
-                    r.get::<_, Option<i64>>(5)?,
-                    r.get::<_, bool>(6)?,
+                    r.get::<_, i64>(3)?,
+                    json::<Until>(r, 4)?,
+                    json::<Vec<Group>>(r, 5)?,
+                    r.get::<_, Option<i64>>(6)?,
                     r.get::<_, bool>(7)?,
+                    r.get::<_, bool>(8)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
         };
         let mut new_events = Vec::new();
         for fact in &facts {
-            if !items.iter().any(|(_, start, expires, ..)| {
+            if !items.iter().any(|(_, _, start, expires, ..)| {
                 (*start..*expires).contains(&fact.source_at.unwrap_or(at))
             }) {
                 continue;
@@ -549,7 +1080,18 @@ impl Store {
                 new_events.push((fact, tx.last_insert_rowid()));
             }
         }
-        for (id, start, expiry, until, groups, prior_cutoff, scripted, renew_on_activity) in items {
+        for (
+            id,
+            watch_consumer,
+            start,
+            expiry,
+            until,
+            groups,
+            prior_cutoff,
+            scripted,
+            renew_on_activity,
+        ) in items
+        {
             let terminal = if prior_cutoff.is_some() {
                 None
             } else {
@@ -579,8 +1121,47 @@ impl Store {
                 }
                 if groups.contains(&fact.kind.group()) {
                     let inserted = tx.execute("INSERT OR IGNORE INTO deliveries(watch_id,event_id,consumer) SELECT w.id,?2,w.consumer FROM watches w WHERE w.id=?1", params![id,event])?;
-                    if scripted && inserted > 0 {
-                        scripts.push(tx.last_insert_rowid());
+                    if inserted > 0 {
+                        let delivery_id = tx.last_insert_rowid();
+                        if scripted {
+                            scripts.push(delivery_id);
+                        } else if let Some(incarnation) = &store_incarnation {
+                            let wake_consumer = wake::shadow_consumer(
+                                &wake_config.consumer_prefix,
+                                &watch_consumer,
+                            )?;
+                            let idem_key =
+                                wake::idempotency_key(incarnation, delivery_id, &wake_consumer);
+                            let payload = wake::build_event_payload(wake::PayloadContext {
+                                store_incarnation: incarnation,
+                                delivery_id,
+                                watch_id: id,
+                                event_id: event,
+                                consumer: &watch_consumer,
+                                target: &job.target,
+                                fact,
+                                observed_at: at,
+                            });
+                            let queued = tx.execute(
+                                "INSERT OR IGNORE INTO wake_outbox(
+                                     delivery_id, watch_id, event_id, consumer, wake_consumer,
+                                     idempotency_key, requested_policy, payload, status,
+                                     attempts, next_attempt_at, created_at, updated_at
+                                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'pending',0,?9,?9,?9)",
+                                params![
+                                    delivery_id,
+                                    id,
+                                    event,
+                                    watch_consumer,
+                                    wake_consumer,
+                                    idem_key,
+                                    wake::HARD_POLICY,
+                                    serde_json::to_string(&payload)?,
+                                    at,
+                                ],
+                            )?;
+                            wake_enqueued += queued;
+                        }
                     }
                 }
             }
@@ -626,7 +1207,10 @@ impl Store {
             params![job.target.id, serde_json::to_string(&poll)?],
         )?;
         tx.commit()?;
-        Ok(scripts)
+        Ok(SaveOutcome {
+            scripts,
+            wake_enqueued,
+        })
     }
 }
 
@@ -794,13 +1378,17 @@ mod tests {
             node_id: None,
             details: value!({}),
         }];
-        let scripts = store.save(&job, facts.clone(), None, false, 1002).unwrap();
+        let scripts = store
+            .save(&job, facts.clone(), None, false, 1002)
+            .unwrap()
+            .scripts;
         assert_eq!(scripts.len(), 2);
         assert!(scripts.iter().all(|&id| store.script_pending(id).unwrap()));
         assert!(
             store
                 .save(&job, facts, None, false, 1002)
                 .unwrap()
+                .scripts
                 .is_empty()
         );
         store.ack(&scripts[..1], &recipients[0], 1002).unwrap();
@@ -906,5 +1494,259 @@ mod tests {
             db.list("local", true).unwrap()[0].end_reason.as_deref(),
             Some("expired")
         );
+    }
+
+    #[test]
+    fn wake_outbox_atomic_enqueue_excludes_scripts_and_deduplicates_polls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(&dir.path().join("state.db")).unwrap();
+        let cfg = wake::WakeConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        db.set_wake_config(&cfg).unwrap();
+
+        let t = target();
+        db.add(
+            &t,
+            "alice/demo#5",
+            Subscription::new("local", Some(3600), Until::Terminal, &[]),
+            100,
+        )
+        .unwrap();
+        db.add(
+            &t,
+            "alice/demo#5",
+            Subscription::new("script:sha256:test", Some(3600), Until::Terminal, &[])
+                .with_script("/bin/true"),
+            100,
+        )
+        .unwrap();
+        let job = db.jobs(100).unwrap().remove(0);
+        let fact = Fact {
+            key: "comment:1".into(),
+            kind: EventKind::CommentCreated,
+            source_at: Some(105),
+            node_id: Some("IC_1".into()),
+            details: value!({"author":"bob","url":"https://github.com/alice/demo/issues/5#issuecomment-1","body":"SECRET_SHOULD_NOT_APPEAR"}),
+        };
+        let first = db.save(&job, vec![fact.clone()], None, false, 110).unwrap();
+        assert_eq!(first.scripts.len(), 1);
+        assert_eq!(first.wake_enqueued, 1);
+
+        // Repeated identical poll must not duplicate delivery or outbox entry.
+        let second = db.save(&job, vec![fact], None, false, 120).unwrap();
+        assert_eq!(second.scripts.len(), 0);
+        assert_eq!(second.wake_enqueued, 0);
+
+        let rows = db.outbox_list(None, None, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].consumer, "local");
+        assert_eq!(rows[0].wake_consumer, "shadow:local");
+        assert_eq!(rows[0].requested_policy, "inbox_only");
+        assert_eq!(rows[0].status, wake::OutboxStatus::Pending);
+        let payload_str = rows[0].payload.to_string();
+        assert!(!payload_str.contains("SECRET_SHOULD_NOT_APPEAR"));
+        assert!(payload_str.contains("alice/demo#5"));
+    }
+
+    #[test]
+    fn wake_outbox_prune_protects_pending_rows_for_thirty_days_and_surfaces_expired_show() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(&dir.path().join("state.db")).unwrap();
+        let cfg = wake::WakeConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        db.set_wake_config(&cfg).unwrap();
+
+        let t = target();
+        db.add(
+            &t,
+            "alice/demo#5",
+            Subscription::new("local", Some(3600), Until::Terminal, &[]),
+            100,
+        )
+        .unwrap();
+        let job = db.jobs(100).unwrap().remove(0);
+        db.save(
+            &job,
+            vec![Fact {
+                key: "comment:1".into(),
+                kind: EventKind::CommentCreated,
+                source_at: Some(105),
+                node_id: None,
+                details: value!({"author":"bob"}),
+            }],
+            None,
+            false,
+            110,
+        )
+        .unwrap();
+        let delivery_id = db.inbox("local", 0, 10, false).unwrap()[0].id;
+        // Ack the watch/delivery or let watch end so normal 7-day retention would prune the event.
+        db.remove("alice/demo#5", "local", 120).unwrap();
+
+        // At 8 days (past 7-day RETENTION, within 30-day OUTBOX_MAX_AGE):
+        // pending outbox row MUST protect its source event and MUST NOT be cascade-deleted.
+        let day8 = 110 + 8 * DAY;
+        db.prune(day8).unwrap();
+        let rows = db.outbox_list(None, None, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, wake::OutboxStatus::Pending);
+        assert!(db.show(delivery_id, "local").is_ok());
+
+        // At 31 days (past 30-day OUTBOX_MAX_AGE):
+        // pending outbox row transitions to explicit `expired`, source event is pruned,
+        // and `show` explains that the delivery expired after local retention.
+        let day31 = 110 + 31 * DAY;
+        db.prune(day31).unwrap();
+        let rows = db.outbox_list(None, None, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, wake::OutboxStatus::Expired);
+        assert!(
+            rows[0]
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("outbox retention exceeded")
+        );
+        let err = db.show(delivery_id, "local").unwrap_err().to_string();
+        assert!(err.contains("delivery not found for this consumer"));
+        assert!(err.contains("expired after local retention"));
+
+        // After another 31 days (past OUTBOX_RETENTION), expired receipt is cleaned up.
+        db.prune(day31 + 31 * DAY).unwrap();
+        assert!(db.outbox_list(None, None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn wake_outbox_gates_pre_export_ack_and_removed_watch_but_delivers_terminal_and_ambiguous_retry()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(&dir.path().join("state.db")).unwrap();
+        let cfg = wake::WakeConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        db.set_wake_config(&cfg).unwrap();
+
+        let t = target();
+        db.add(
+            &t,
+            "alice/demo#5",
+            Subscription::new("acked-before", Some(3600), Until::Terminal, &[]),
+            100,
+        )
+        .unwrap();
+        db.add(
+            &t,
+            "alice/demo#5",
+            Subscription::new("removed-before", Some(3600), Until::Terminal, &[]),
+            100,
+        )
+        .unwrap();
+        db.add(
+            &t,
+            "alice/demo#5",
+            Subscription::new("ambiguous-retry", Some(3600), Until::Terminal, &[]),
+            100,
+        )
+        .unwrap();
+        let job = db.jobs(100).unwrap().remove(0);
+        db.save(
+            &job,
+            vec![Fact {
+                key: "comment:1".into(),
+                kind: EventKind::CommentCreated,
+                source_at: Some(105),
+                node_id: None,
+                details: value!({"author":"bob"}),
+            }],
+            None,
+            false,
+            110,
+        )
+        .unwrap();
+
+        // 1. Pre-export ACK (e.g. Pi self-comment echo or manual ack) with attempts == 0 -> skipped.
+        let ack_del = db.inbox("acked-before", 0, 10, false).unwrap()[0].id;
+        db.ack(&[ack_del], "acked-before", 111).unwrap();
+        let row = db.outbox_by_delivery(ack_del).unwrap().unwrap();
+        assert!(matches!(
+            db.prepare_outbox_attempt(row.id, 112, false).unwrap(),
+            OutboxAttemptAction::Skipped { .. }
+        ));
+
+        // 2. Removed watch with attempts == 0 -> skipped.
+        let rem_del = db.inbox("removed-before", 0, 10, false).unwrap()[0].id;
+        db.remove("alice/demo#5", "removed-before", 111).unwrap();
+        let row = db.outbox_by_delivery(rem_del).unwrap().unwrap();
+        assert!(matches!(
+            db.prepare_outbox_attempt(row.id, 112, false).unwrap(),
+            OutboxAttemptAction::Skipped { .. }
+        ));
+
+        // 3. Ambiguous retry (attempts > 0) reconciles even if user ACKed after the ambiguous send.
+        let retry_del = db.inbox("ambiguous-retry", 0, 10, false).unwrap()[0].id;
+        let row = db.outbox_by_delivery(retry_del).unwrap().unwrap();
+        assert!(matches!(
+            db.prepare_outbox_attempt(row.id, 111, false).unwrap(),
+            OutboxAttemptAction::Send(_)
+        ));
+        db.record_outbox_retryable(row.id, "timeout", 112).unwrap();
+        db.ack(&[retry_del], "ambiguous-retry", 113).unwrap();
+        assert!(matches!(
+            db.prepare_outbox_attempt(row.id, 120, false).unwrap(),
+            OutboxAttemptAction::Send(_)
+        ));
+
+        // 4. Terminal watch (`closed`) MUST still send and publishing must NEVER set deliveries.acked.
+        db.add(
+            &t,
+            "alice/demo#5",
+            Subscription::new("terminal-user", Some(3600), Until::Terminal, &[]),
+            200,
+        )
+        .unwrap();
+        let job2 = db.jobs(200).unwrap().remove(0);
+        db.save(
+            &job2,
+            vec![Fact::lifecycle(EventKind::Closed, 205)],
+            Some((State::Closed, 205)),
+            true,
+            210,
+        )
+        .unwrap();
+        let term_del = db.inbox("terminal-user", 0, 10, false).unwrap()[0].id;
+        let row = db.outbox_by_delivery(term_del).unwrap().unwrap();
+        assert!(matches!(
+            db.prepare_outbox_attempt(row.id, 211, false).unwrap(),
+            OutboxAttemptAction::Send(_)
+        ));
+        let receipt = wake::WakeReceipt {
+            store_incarnation_id: "wake_inc_1".into(),
+            delivery_id: 42,
+            event_id: "ev_42".into(),
+            producer_namespace: "agent-pr-alerts".into(),
+            requested_policy: "inbox_only".into(),
+            effective_policy: "inbox_only".into(),
+            canonical_sha256: "abc".into(),
+            duplicate: false,
+            quarantine_reason: None,
+        };
+        db.record_outbox_delivered(row.id, &receipt, 212).unwrap();
+        // Alerts inbox delivery MUST remain unread (acked == false)!
+        assert_eq!(db.inbox("terminal-user", 0, 10, false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rotate_store_incarnation_changes_future_idempotency_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(&dir.path().join("state.db")).unwrap();
+        let before = db.store_incarnation().unwrap();
+        let after = db.rotate_store_incarnation().unwrap();
+        assert_ne!(before, after);
+        assert_eq!(db.store_incarnation().unwrap(), after);
     }
 }
