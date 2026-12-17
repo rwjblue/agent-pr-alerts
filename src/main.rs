@@ -3,7 +3,7 @@ use agent_pr_alerts::{
     protocol::{self, Frame, Request},
     script,
     service::{self, Paths, Start},
-    wake::{OutboxEntry, OutboxStatus, WakeConfig},
+    wake::{self, OutboxEntry, OutboxStatus, WakeConfig},
 };
 use anyhow::{Result, bail, ensure};
 use clap::{
@@ -278,8 +278,11 @@ impl From<WakeStatusFilter> for OutboxStatus {
 
 #[derive(Subcommand)]
 enum WakeCommand {
-    /// Show Wake shadow export configuration, authority epoch, and outbox counts without starting the service.
+    /// Show Wake export/cutover configuration, consumer authorities, and outbox counts without starting the service.
     Status {
+        /// Optional consumer name to highlight in the status report.
+        #[arg(long)]
+        consumer: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -314,6 +317,9 @@ enum WakeCommand {
         /// Non-empty shadow recipient prefix (default `shadow:`) isolating shadow deliveries from active consumers.
         #[arg(long)]
         consumer_prefix: Option<String>,
+        /// Allow changing the Agent Wake target while consumers are already cut over.
+        #[arg(long)]
+        retarget: bool,
         #[arg(long)]
         json: bool,
     },
@@ -322,7 +328,44 @@ enum WakeCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Drain due Wake outbox entries immediately (or replay one `--delivery-id` idempotently).
+    /// Preflight Agent Wake and cut over one consumer's wake delivery onto Agent Wake (`wake_if_open`).
+    Cutover {
+        /// Named consumer to cut over (for example `pi:<session-id>` or `project:<slug>`).
+        #[arg(long)]
+        consumer: String,
+        /// Path or executable name of the `agent-wake` CLI binary.
+        #[arg(long)]
+        binary: Option<String>,
+        /// Optional explicit Agent Wake state directory (`--state-dir`).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Target Agent Wake profile name (`--profile`).
+        #[arg(long)]
+        profile: Option<String>,
+        /// Producer namespace passed to `agent-wake --producer` (clears `--as-producer`).
+        #[arg(long, conflicts_with = "as_producer")]
+        producer: Option<String>,
+        /// Registered producer profile passed to `agent-wake --as-producer`.
+        #[arg(long, conflicts_with = "producer")]
+        as_producer: Option<String>,
+        /// Allow changing the Agent Wake target while consumers are already cut over.
+        #[arg(long)]
+        retarget: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reversibly roll back wake delivery from Agent Wake back to Agent PR Alerts without losing state.
+    Rollback {
+        /// Single consumer to roll back to Alerts wake authority.
+        #[arg(long, conflicts_with = "all", required_unless_present = "all")]
+        consumer: Option<String>,
+        /// Roll back all consumers currently on Agent Wake authority.
+        #[arg(long, conflicts_with = "consumer")]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Drain due Wake outbox publishes and ACK syncs immediately (or replay one `--delivery-id` idempotently).
     Drain {
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         delivery_id: Option<i64>,
@@ -490,6 +533,9 @@ fn outbox_line(entry: &OutboxEntry) -> String {
     );
     if let Some(wake_id) = entry.wake_delivery_id {
         line.push_str(&format!("; wake_delivery#{wake_id}"));
+    }
+    if entry.ack_sync_status != wake::AckSyncStatus::None {
+        line.push_str(&format!("; ack_sync:{:?}", entry.ack_sync_status));
     }
     if let Some(err) = &entry.last_error {
         line.push_str(&format!("; last: {}", safe(err)));
@@ -843,8 +889,27 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
             }
         }
         AlertsAction::Wake { command } => match command {
-            WakeCommand::Status { json } => {
-                let v = service::wake_status(&p)?;
+            WakeCommand::Status { consumer, json } => {
+                let mut v = service::wake_status(&p)?;
+                if let Some(name) = consumer {
+                    model::consumer(&name)?;
+                    let matched = v["consumers"]
+                        .as_array()
+                        .and_then(|rows| {
+                            rows.iter()
+                                .find(|row| row["consumer"].as_str() == Some(name.as_str()))
+                                .cloned()
+                        })
+                        .unwrap_or_else(|| {
+                            json!({
+                                "consumer": name,
+                                "authority": "alerts",
+                                "authority_epoch": null,
+                                "freshness_watermark_delivery_id": 0,
+                            })
+                        });
+                    v["consumer"] = matched;
+                }
                 if json {
                     output(&v)?;
                 } else {
@@ -878,6 +943,7 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                 producer,
                 as_producer,
                 consumer_prefix,
+                retarget,
                 json,
             } => {
                 let current = service::wake_status(&p)?;
@@ -906,7 +972,7 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                 if let Some(consumer_prefix) = consumer_prefix {
                     config.consumer_prefix = consumer_prefix;
                 }
-                let v = service::configure_wake(&p, config).await?;
+                let v = service::configure_wake(&p, config, retarget).await?;
                 if json {
                     output(&v)?;
                 } else {
@@ -918,12 +984,84 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                 let mut config: WakeConfig =
                     serde_json::from_value(current["config"].clone()).unwrap_or_default();
                 config.enabled = false;
-                let v = service::configure_wake(&p, config).await?;
+                let v = service::configure_wake(&p, config, false).await?;
                 if json {
                     output(&v)?;
                 } else {
+                    let cutover_active = v["consumers"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|row| row["authority"] == "wake"));
+                    if cutover_active {
+                        text(
+                            "Wake shadow export disabled. Cut-over consumers remain on Agent Wake until you run `agent-pr-alerts wake rollback`.",
+                        )?;
+                    } else {
+                        text(
+                            "Wake shadow export disabled; Alerts local delivery remains authoritative.",
+                        )?;
+                    }
+                }
+            }
+            WakeCommand::Cutover {
+                consumer,
+                binary,
+                state_dir,
+                profile,
+                producer,
+                as_producer,
+                retarget,
+                json,
+            } => {
+                let current = service::wake_status(&p)?;
+                let mut config: WakeConfig =
+                    serde_json::from_value(current["config"].clone()).unwrap_or_default();
+                if let Some(binary) = binary {
+                    config.binary = binary;
+                }
+                if let Some(state_dir) = state_dir {
+                    let rendered = state_dir
+                        .to_str()
+                        .ok_or_else(|| anyhow::anyhow!("wake --state-dir must be valid UTF-8"))?;
+                    config.state_dir = Some(rendered.to_owned());
+                }
+                if let Some(profile) = profile {
+                    config.profile = profile;
+                }
+                if let Some(producer) = producer {
+                    config.as_producer = None;
+                    config.producer_namespace = producer;
+                }
+                if let Some(registered) = as_producer {
+                    config.as_producer = Some(registered);
+                }
+                let v = service::cutover_wake(&p, &consumer, config, retarget).await?;
+                if json {
+                    output(&v)?;
+                } else {
+                    text(&format!(
+                        "Cut over consumer {} to Agent Wake (policy: {}; existing unread backlog preserved without replay).",
+                        safe(&consumer),
+                        wake::CUTOVER_POLICY
+                    ))?;
+                }
+            }
+            WakeCommand::Rollback {
+                consumer,
+                all,
+                json,
+            } => {
+                let target = if all { None } else { consumer.as_deref() };
+                let v = service::rollback_wake(&p, target).await?;
+                if json {
+                    output(&v)?;
+                } else if let Some(name) = target {
+                    text(&format!(
+                        "Rolled back consumer {} to Agent PR Alerts wake authority; watches and unread backlog preserved.",
+                        safe(name)
+                    ))?;
+                } else {
                     text(
-                        "Wake shadow export disabled; Alerts local delivery remains authoritative.",
+                        "Rolled back all cut-over consumers to Agent PR Alerts wake authority; watches and unread backlog preserved.",
                     )?;
                 }
             }
@@ -932,7 +1070,7 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                 if json {
                     output(&serde_json::to_value(&report)?)?;
                 } else {
-                    text(&format!(
+                    let mut summary = format!(
                         "Attempted {}, delivered {} (duplicates {}), skipped {}, expired {}, retryable {}, permanent {}, pending remaining {}.",
                         report.attempted,
                         report.delivered,
@@ -942,7 +1080,18 @@ async fn execute_alerts(action: AlertsAction) -> Result<()> {
                         report.retryable_failures,
                         report.permanent_failures,
                         report.pending_remaining
-                    ))?;
+                    );
+                    if report.ack_attempted > 0 || report.ack_pending_remaining > 0 {
+                        summary.push_str(&format!(
+                            " ACK syncs: attempted {}, synced {}, retryable {}, permanent {}, pending remaining {}.",
+                            report.ack_attempted,
+                            report.ack_synced,
+                            report.ack_retryable_failures,
+                            report.ack_permanent_failures,
+                            report.ack_pending_remaining
+                        ));
+                    }
+                    text(&summary)?;
                 }
             }
             WakeCommand::RotateIncarnation { json } => {

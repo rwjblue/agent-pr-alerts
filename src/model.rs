@@ -494,6 +494,14 @@ pub struct InboxSnapshot {
     pub cursor: i64,
     pub new_unread: i64,
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_authority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness_watermark_delivery_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_target: Option<crate::wake::WakeTarget>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

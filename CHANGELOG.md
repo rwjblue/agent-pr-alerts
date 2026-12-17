@@ -7,6 +7,13 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Cut over PR alert wake delivery onto Agent Wake per consumer with
+  `agent-pr-alerts wake cutover --consumer <CONSUMER>` and roll back cleanly
+  (even while Agent Wake is offline) with `agent-pr-alerts wake rollback`,
+  preserving existing watches and unread feedback, syncing local
+  acknowledgements back into Agent Wake, and keeping closed chats from
+  auto-launching.
+  ([#61](https://github.com/rwjblue/agent-pr-alerts/pull/61))
 - Opt in to a durable, reversible, non-waking (`inbox_only`) Agent Wake shadow
   outbox with `agent-pr-alerts wake enable|disable|status|outbox|drain` so newly
   committed non-script alerts are atomically recorded locally and handed off to

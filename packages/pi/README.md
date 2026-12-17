@@ -107,6 +107,12 @@ newer than the backup. Do not remove SQLite `-wal`/`-shm` sidecars or lease
 files. See the
 [offline recovery procedure](https://github.com/rwjblue/agent-pr-alerts/blob/main/docs/architecture.md#migration-and-recovery).
 
+### Agent Wake cutover
+
+When a consumer has been cut over to Agent Wake (`agent-pr-alerts wake cutover --consumer <CONSUMER>`), Pi delegates wake leasing, readiness deferral, confirmation, and Stop handling to `agent-wake` instead of creating local `pi-wake-*` files, while continuing to read and acknowledge feedback through `agent-pr-alerts` (`watch.sqlite3`). If `agent-wake` is temporarily unavailable, automatic wakes pause safely without falling back to legacy wake files, while inbox tools and commands keep working.
+
+Use `/agent-pr-alerts wake status` to inspect the active wake authority and Agent Wake lease state, or `/agent-pr-alerts wake recover <attempt_id> dismiss|retry [--verified-old-sender-stopped]` to resolve an interrupted wake attempt. To return a consumer to local Agent PR Alerts wakes (even offline), run `agent-pr-alerts wake rollback --consumer <CONSUMER>` (or `--all`). See [Agent Wake integration](https://github.com/rwjblue/agent-pr-alerts/blob/main/docs/wake-export.md) for the full compatibility and rollback matrix.
+
 GitHub bundles always contain a Pi tarball, but not every bundle publishes to
 npm. You can keep using the current npm package when updating the CLI. See the
 [project README](https://github.com/rwjblue/agent-pr-alerts#pi) for compatibility,

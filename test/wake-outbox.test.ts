@@ -575,7 +575,11 @@ test("version skew remains retryable, --as-producer passes registered profile, a
   assert.equal(events[0].idempotency_key, firstKey);
 });
 
-test("real agent-wake binary end-to-end shadow handoff (opt-in via AGENT_WAKE_TEST_BIN)", { ...timed, skip: !realWakeBin }, async t => {
+test(
+  "real agent-wake binary end-to-end shadow handoff (opt-in via AGENT_WAKE_TEST_BIN)",
+  { ...timed, skip: !realWakeBin && process.env.AGENT_WAKE_REQUIRE_REAL_BIN !== "1" },
+  async t => {
+    assert(realWakeBin, "AGENT_WAKE_TEST_BIN is required when AGENT_WAKE_REQUIRE_REAL_BIN=1");
   const baseAt = recentEpoch();
   const f = await fixture(t, { initialAt: baseAt });
   const wakeDir = join(f.dir, "real-wake-state");

@@ -1,6 +1,9 @@
 use crate::{
     model::*,
-    wake::{self, OutboxCounts, OutboxEntry, OutboxStatus, WakeAuthority, WakeConfig, WakeReceipt},
+    wake::{
+        self, AckSyncStatus, OutboxCounts, OutboxEntry, OutboxStatus, WakeAuthority, WakeConfig,
+        WakeConsumerAuthority, WakeReceipt, WakeTarget,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
@@ -121,9 +124,11 @@ fn delivery(row: &Row<'_>) -> rusqlite::Result<(Delivery, Option<String>)> {
     ))
 }
 
-const OUTBOX: &str = "SELECT id,delivery_id,watch_id,event_id,consumer,wake_consumer,idempotency_key,requested_policy,payload,status,attempts,next_attempt_at,created_at,updated_at,settled_at,last_error,wake_store_incarnation_id,wake_delivery_id,wake_event_id,wake_canonical_sha256,wake_effective_policy,wake_duplicate,wake_quarantine_reason FROM wake_outbox";
+const OUTBOX_V5: &str = "SELECT id,delivery_id,watch_id,event_id,consumer,wake_consumer,idempotency_key,requested_policy,payload,status,attempts,next_attempt_at,created_at,updated_at,settled_at,last_error,wake_store_incarnation_id,wake_delivery_id,wake_event_id,wake_canonical_sha256,wake_effective_policy,wake_duplicate,wake_quarantine_reason FROM wake_outbox";
 
-fn outbox_entry(row: &Row<'_>) -> rusqlite::Result<OutboxEntry> {
+const OUTBOX: &str = "SELECT id,delivery_id,watch_id,event_id,consumer,wake_consumer,idempotency_key,requested_policy,authority_epoch,payload,status,attempts,next_attempt_at,created_at,updated_at,settled_at,last_error,wake_store_incarnation_id,wake_delivery_id,wake_event_id,wake_canonical_sha256,wake_effective_policy,wake_duplicate,wake_quarantine_reason,ack_sync_status,ack_sync_attempts,ack_synced_at,ack_sync_last_error FROM wake_outbox";
+
+fn outbox_entry_v5(row: &Row<'_>) -> rusqlite::Result<OutboxEntry> {
     let status_text: String = row.get(9)?;
     let status = OutboxStatus::from_sql(&status_text)
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(9, Type::Text, e.into()))?;
@@ -136,6 +141,7 @@ fn outbox_entry(row: &Row<'_>) -> rusqlite::Result<OutboxEntry> {
         wake_consumer: row.get(5)?,
         idempotency_key: row.get(6)?,
         requested_policy: row.get(7)?,
+        authority_epoch: 1,
         payload: json(row, 8)?,
         status,
         attempts: row.get(10)?,
@@ -151,6 +157,49 @@ fn outbox_entry(row: &Row<'_>) -> rusqlite::Result<OutboxEntry> {
         wake_effective_policy: row.get(20)?,
         wake_duplicate: row.get::<_, Option<i64>>(21)?.map(|v| v != 0),
         wake_quarantine_reason: row.get(22)?,
+        ack_sync_status: AckSyncStatus::None,
+        ack_sync_attempts: 0,
+        ack_synced_at: None,
+        ack_sync_last_error: None,
+    })
+}
+
+fn outbox_entry(row: &Row<'_>) -> rusqlite::Result<OutboxEntry> {
+    let status_text: String = row.get(10)?;
+    let status = OutboxStatus::from_sql(&status_text)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(10, Type::Text, e.into()))?;
+    let ack_sync_text: String = row.get(24)?;
+    let ack_sync_status = AckSyncStatus::from_sql(&ack_sync_text)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(24, Type::Text, e.into()))?;
+    Ok(OutboxEntry {
+        id: row.get(0)?,
+        delivery_id: row.get(1)?,
+        watch_id: row.get(2)?,
+        event_id: row.get(3)?,
+        consumer: row.get(4)?,
+        wake_consumer: row.get(5)?,
+        idempotency_key: row.get(6)?,
+        requested_policy: row.get(7)?,
+        authority_epoch: row.get(8)?,
+        payload: json(row, 9)?,
+        status,
+        attempts: row.get(11)?,
+        next_attempt_at: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
+        settled_at: row.get(15)?,
+        last_error: row.get(16)?,
+        wake_store_incarnation_id: row.get(17)?,
+        wake_delivery_id: row.get(18)?,
+        wake_event_id: row.get(19)?,
+        wake_canonical_sha256: row.get(20)?,
+        wake_effective_policy: row.get(21)?,
+        wake_duplicate: row.get::<_, Option<i64>>(22)?.map(|v| v != 0),
+        wake_quarantine_reason: row.get(23)?,
+        ack_sync_status,
+        ack_sync_attempts: row.get(25)?,
+        ack_synced_at: row.get(26)?,
+        ack_sync_last_error: row.get(27)?,
     })
 }
 
@@ -199,6 +248,122 @@ fn wake_authority_from(db: &Connection) -> Result<WakeAuthority> {
     .context("read wake_authority record")
 }
 
+fn ensure_retarget_allowed(
+    db: &Connection,
+    prior: &WakeConfig,
+    next: &WakeConfig,
+    retarget: bool,
+) -> Result<()> {
+    if retarget || prior.same_target(next) {
+        return Ok(());
+    }
+    let mut stmt = db.prepare(
+        "SELECT consumer FROM wake_consumers WHERE authority='wake' ORDER BY consumer ASC",
+    )?;
+    let active: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if active.is_empty() {
+        return Ok(());
+    }
+    let state_desc = prior
+        .state_dir
+        .as_deref()
+        .map(|d| format!(", state_dir='{d}'"))
+        .unwrap_or_default();
+    bail!(
+        "cannot retarget Agent Wake while consumer(s) {} are cut over (current target: binary='{}', profile='{}'{}); pass --retarget to move all cut-over consumers or run `agent-pr-alerts wake rollback` first",
+        active.join(", "),
+        prior.binary,
+        prior.profile,
+        state_desc
+    )
+}
+
+fn update_global_wake_authority(db: &Connection, generation: Option<i64>) -> Result<()> {
+    let wake_count: i64 = db.query_row(
+        "SELECT COUNT(*) FROM wake_consumers WHERE authority='wake'",
+        [],
+        |r| r.get(0),
+    )?;
+    let alerts_count: i64 = db.query_row(
+        "SELECT COUNT(*) FROM wake_consumers WHERE authority='alerts'",
+        [],
+        |r| r.get(0),
+    )?;
+    let other_active_alerts: i64 = db.query_row(
+        "SELECT COUNT(DISTINCT consumer) FROM watches
+         WHERE ended IS NULL AND script IS NULL
+           AND consumer NOT IN (SELECT consumer FROM wake_consumers WHERE authority='wake')",
+        [],
+        |r| r.get(0),
+    )?;
+    let summary = if wake_count == 0 {
+        "alerts"
+    } else if alerts_count > 0 || other_active_alerts > 0 {
+        "mixed"
+    } else {
+        "wake"
+    };
+    let min_gen = generation.unwrap_or(0);
+    db.execute(
+        "UPDATE wake_authority
+         SET authority=?1,
+             authority_epoch=authority_epoch+1,
+             freshness_watermark_delivery_id=MAX(
+                 freshness_watermark_delivery_id,
+                 COALESCE((SELECT MAX(id) FROM deliveries), 0)
+             ),
+             min_cutover_generation=MAX(min_cutover_generation, ?2)
+         WHERE id=1",
+        params![summary, min_gen],
+    )?;
+    Ok(())
+}
+
+fn consumer_authority_from(db: &Connection, to: &str) -> Result<Option<WakeConsumerAuthority>> {
+    if migrations::version(db)? < wake::CUTOVER_SCHEMA {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT consumer, authority, authority_epoch, freshness_watermark_delivery_id, updated_at
+             FROM wake_consumers WHERE consumer=?1",
+            [to],
+            |r| {
+                Ok(WakeConsumerAuthority {
+                    consumer: r.get(0)?,
+                    authority: r.get(1)?,
+                    authority_epoch: r.get(2)?,
+                    freshness_watermark_delivery_id: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn wake_consumers_from(db: &Connection) -> Result<Vec<WakeConsumerAuthority>> {
+    if migrations::version(db)? < wake::CUTOVER_SCHEMA {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare(
+        "SELECT consumer, authority, authority_epoch, freshness_watermark_delivery_id, updated_at
+         FROM wake_consumers ORDER BY consumer ASC",
+    )?;
+    Ok(stmt
+        .query_map([], |r| {
+            Ok(WakeConsumerAuthority {
+                consumer: r.get(0)?,
+                authority: r.get(1)?,
+                authority_epoch: r.get(2)?,
+                freshness_watermark_delivery_id: r.get(3)?,
+                updated_at: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 fn outbox_counts_from(db: &Connection) -> Result<OutboxCounts> {
     let mut stmt = db.prepare("SELECT status, COUNT(*) FROM wake_outbox GROUP BY status")?;
     let mut counts = OutboxCounts::default();
@@ -214,6 +379,23 @@ fn outbox_counts_from(db: &Connection) -> Result<OutboxCounts> {
             _ => {}
         }
     }
+    if migrations::version(db)? >= wake::CUTOVER_SCHEMA {
+        let mut ack_stmt = db.prepare(
+            "SELECT ack_sync_status, COUNT(*) FROM wake_outbox
+             WHERE ack_sync_status != 'none' GROUP BY ack_sync_status",
+        )?;
+        let ack_rows =
+            ack_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in ack_rows {
+            let (status, count) = row?;
+            match status.as_str() {
+                "pending" => counts.ack_sync_pending = count,
+                "synced" => counts.ack_sync_synced = count,
+                "failed_permanent" => counts.ack_sync_failed_permanent = count,
+                _ => {}
+            }
+        }
+    }
     Ok(counts)
 }
 
@@ -227,6 +409,17 @@ fn outbox_list_from(
         consumer(to)?;
     }
     let status_str = status.map(OutboxStatus::as_str);
+    if migrations::version(db)? < wake::CUTOVER_SCHEMA {
+        let mut stmt = db.prepare(&format!(
+            "{OUTBOX_V5} WHERE (?1 IS NULL OR status=?1) AND (?2 IS NULL OR consumer=?2) ORDER BY id ASC LIMIT ?3"
+        ))?;
+        return Ok(stmt
+            .query_map(
+                params![status_str, to, limit.clamp(1, 100)],
+                outbox_entry_v5,
+            )?
+            .collect::<rusqlite::Result<_>>()?);
+    }
     let mut stmt = db.prepare(&format!(
         "{OUTBOX} WHERE (?1 IS NULL OR status=?1) AND (?2 IS NULL OR consumer=?2) ORDER BY id ASC LIMIT ?3"
     ))?;
@@ -240,12 +433,20 @@ fn wake_status_from(db: &Connection) -> Result<Value> {
     let authority = wake_authority_from(db)?;
     let store_incarnation = store_incarnation_from(db)?;
     let counts = outbox_counts_from(db)?;
+    let consumers = wake_consumers_from(db)?;
+    let has_wake_consumer = consumers.iter().any(|c| c.authority == "wake");
+    let policy_ceiling = if has_wake_consumer {
+        wake::CUTOVER_POLICY
+    } else {
+        wake::HARD_POLICY
+    };
     Ok(json_value!({
         "enabled": config.enabled,
-        "policy_ceiling": wake::HARD_POLICY,
+        "policy_ceiling": policy_ceiling,
         "store_incarnation": store_incarnation,
         "config": config,
         "authority": authority,
+        "consumers": consumers,
         "counts": counts,
     }))
 }
@@ -367,10 +568,184 @@ impl Store {
         outbox_counts_from(&self.0)
     }
 
+    pub fn has_cutover_consumers(&self) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM wake_consumers WHERE authority='wake')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn has_active_wake_outbox(&self) -> Result<bool> {
-        Ok(self.wake_config()?.enabled
-            && !self.control()?.paused
-            && self.outbox_counts()?.pending > 0)
+        if self.control()?.paused {
+            return Ok(false);
+        }
+        let counts = self.outbox_counts()?;
+        let shadow_enabled = self.wake_config()?.enabled;
+        let has_cutover = self.has_cutover_consumers()?;
+        if counts.ack_sync_pending > 0 && (has_cutover || shadow_enabled) {
+            return Ok(true);
+        }
+        if counts.pending == 0 {
+            return Ok(false);
+        }
+        if shadow_enabled {
+            return Ok(true);
+        }
+        // When shadow export is off, keep the daemon alive only for cut-over
+        // (`wake_if_open`) rows: either while the consumer is still cut over,
+        // or while an ambiguous in-flight publish (attempts > 0) reconciles.
+        let active_cutover: i64 = self.0.query_row(
+            "SELECT COUNT(*) FROM wake_outbox o
+             WHERE o.status='pending'
+               AND o.requested_policy='wake_if_open'
+               AND (
+                   o.attempts>0
+                   OR EXISTS(
+                       SELECT 1 FROM wake_consumers c
+                       WHERE c.consumer=o.consumer AND c.authority='wake'
+                   )
+               )",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(active_cutover > 0)
+    }
+
+    pub fn cutover_consumer(
+        &mut self,
+        to: &str,
+        config: Option<&WakeConfig>,
+        retarget: bool,
+        generation: i64,
+        at: i64,
+    ) -> Result<Value> {
+        named_consumer(to)?;
+        wake::consumer_id_for_cutover(to)?;
+        if let Some(cfg) = config {
+            cfg.validate()?;
+        }
+        let tx = self.0.transaction()?;
+        if let Some(cfg) = config {
+            let prior = wake_config_from(&tx)?;
+            ensure_retarget_allowed(&tx, &prior, cfg, retarget)?;
+            tx.execute(
+                "INSERT INTO metadata(key, value) VALUES ('wake_export_config', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [serde_json::to_string(cfg)?],
+            )?;
+            tx.execute(
+                "UPDATE wake_outbox SET next_attempt_at = MIN(next_attempt_at, ?1) WHERE status='pending'",
+                [at],
+            )?;
+            tx.execute(
+                "UPDATE wake_outbox SET ack_sync_next_attempt_at = MIN(COALESCE(ack_sync_next_attempt_at, ?1), ?1)
+                 WHERE ack_sync_status='pending'",
+                [at],
+            )?;
+        }
+        let max_delivery_id: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM deliveries WHERE consumer=?1",
+            [to],
+            |r| r.get(0),
+        )?;
+        let existing = consumer_authority_from(&tx, to)?;
+        let (next_epoch, next_watermark) = match existing {
+            Some(row) if row.authority == "wake" => (
+                row.authority_epoch,
+                row.freshness_watermark_delivery_id.max(max_delivery_id),
+            ),
+            Some(row) => (
+                row.authority_epoch + 1,
+                row.freshness_watermark_delivery_id.max(max_delivery_id),
+            ),
+            None => (1, max_delivery_id),
+        };
+        tx.execute(
+            "INSERT INTO wake_consumers(consumer, authority, authority_epoch, freshness_watermark_delivery_id, updated_at)
+             VALUES (?1, 'wake', ?2, ?3, ?4)
+             ON CONFLICT(consumer) DO UPDATE SET
+                 authority='wake',
+                 authority_epoch=excluded.authority_epoch,
+                 freshness_watermark_delivery_id=excluded.freshness_watermark_delivery_id,
+                 updated_at=excluded.updated_at",
+            params![to, next_epoch, next_watermark, at],
+        )?;
+        update_global_wake_authority(&tx, Some(generation))?;
+        let mut status = wake_status_from(&tx)?;
+        let consumer_state = consumer_authority_from(&tx, to)?;
+        status["consumer"] = serde_json::to_value(consumer_state)?;
+        tx.commit()?;
+        Ok(status)
+    }
+
+    pub fn rollback_consumer(&mut self, to: Option<&str>, at: i64) -> Result<Value> {
+        if let Some(to) = to {
+            named_consumer(to)?;
+        }
+        let tx = self.0.transaction()?;
+        let targets: Vec<String> = if let Some(to) = to {
+            vec![to.to_owned()]
+        } else {
+            let mut stmt = tx.prepare(
+                "SELECT consumer FROM wake_consumers WHERE authority='wake' ORDER BY consumer ASC",
+            )?;
+            let rows: Vec<String> = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        let mut rolled_back = Vec::new();
+        for consumer_name in &targets {
+            let max_delivery_id: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM deliveries WHERE consumer=?1",
+                [consumer_name],
+                |r| r.get(0),
+            )?;
+            if let Some(row) = consumer_authority_from(&tx, consumer_name)? {
+                let next_epoch = if row.authority == "wake" {
+                    row.authority_epoch + 1
+                } else {
+                    row.authority_epoch
+                };
+                let next_watermark = row.freshness_watermark_delivery_id.max(max_delivery_id);
+                tx.execute(
+                    "UPDATE wake_consumers
+                     SET authority='alerts',
+                         authority_epoch=?2,
+                         freshness_watermark_delivery_id=?3,
+                         updated_at=?4
+                     WHERE consumer=?1",
+                    params![consumer_name, next_epoch, next_watermark, at],
+                )?;
+                if row.authority == "wake" {
+                    rolled_back.push(consumer_name.clone());
+                }
+            }
+            // Cancel unsent wake_if_open deliveries for this consumer so Agent Wake never
+            // triggers a stale wake after rollback. Rows with attempts > 0 still reconcile
+            // idempotently so durable receipts stay accurate.
+            tx.execute(
+                "UPDATE wake_outbox
+                 SET status='skipped',
+                     settled_at=?2,
+                     updated_at=?2,
+                     last_error='consumer rolled back to alerts authority before export'
+                 WHERE consumer=?1
+                   AND requested_policy='wake_if_open'
+                   AND status='pending'
+                   AND attempts=0",
+                params![consumer_name, at],
+            )?;
+        }
+        update_global_wake_authority(&tx, None)?;
+        let mut status = wake_status_from(&tx)?;
+        status["rolled_back_consumers"] = serde_json::to_value(rolled_back)?;
+        if let Some(to) = to {
+            status["consumer"] = serde_json::to_value(consumer_authority_from(&tx, to)?)?;
+        }
+        tx.commit()?;
+        Ok(status)
     }
 
     pub fn outbox_list(
@@ -382,10 +757,16 @@ impl Store {
         outbox_list_from(&self.0, status, to, limit)
     }
 
-    pub fn set_wake_config(&mut self, config: &WakeConfig, at: i64) -> Result<Value> {
+    pub fn set_wake_config(
+        &mut self,
+        config: &WakeConfig,
+        retarget: bool,
+        at: i64,
+    ) -> Result<Value> {
         config.validate()?;
         let tx = self.0.transaction()?;
         let prior = wake_config_from(&tx)?;
+        ensure_retarget_allowed(&tx, &prior, config, retarget)?;
         tx.execute(
             "INSERT INTO metadata(key, value) VALUES ('wake_export_config', ?1)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -437,7 +818,7 @@ impl Store {
     }
 
     pub fn next_outbox_due(&self) -> Result<Option<i64>> {
-        Ok(self
+        let publish_due: Option<i64> = self
             .0
             .query_row(
                 "SELECT MIN(next_attempt_at) FROM wake_outbox WHERE status='pending'",
@@ -445,7 +826,122 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?
-            .flatten())
+            .flatten();
+        let ack_due: Option<i64> = self
+            .0
+            .query_row(
+                "SELECT MIN(ack_sync_next_attempt_at) FROM wake_outbox WHERE ack_sync_status='pending'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(match (publish_due, ack_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        })
+    }
+
+    pub fn due_ack_syncs(
+        &self,
+        at: i64,
+        ignore_backoff: bool,
+        limit: u32,
+    ) -> Result<Vec<OutboxEntry>> {
+        let mut stmt = self.0.prepare(&format!(
+            "{OUTBOX} WHERE ack_sync_status='pending' AND (?1 OR COALESCE(ack_sync_next_attempt_at, 0)<=?2) ORDER BY id ASC LIMIT ?3"
+        ))?;
+        Ok(stmt
+            .query_map(
+                params![ignore_backoff, at, limit.clamp(1, 100)],
+                outbox_entry,
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn record_ack_synced(&mut self, outbox_id: i64, at: i64) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute(
+            "UPDATE wake_outbox
+             SET ack_sync_status='synced',
+                 ack_sync_attempts=ack_sync_attempts+1,
+                 ack_sync_next_attempt_at=NULL,
+                 ack_synced_at=?2,
+                 ack_sync_last_error=NULL,
+                 updated_at=?2
+             WHERE id=?1 AND ack_sync_status='pending'",
+            params![outbox_id, at],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_ack_retryable(&mut self, outbox_id: i64, error: &str, at: i64) -> Result<()> {
+        let tx = self.0.transaction()?;
+        let row: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT ack_sync_attempts, COALESCE(ack_sync_armed_at, created_at)
+                 FROM wake_outbox WHERE id=?1 AND ack_sync_status='pending'",
+                [outbox_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((attempts, armed_at)) = row {
+            let next_attempts = attempts + 1;
+            if armed_at < at - wake::OUTBOX_MAX_AGE {
+                let expired_err = if error.is_empty() {
+                    "ack sync retention exceeded before Agent Wake accepted ack".to_owned()
+                } else {
+                    format!(
+                        "ack sync retention exceeded before Agent Wake accepted ack (last error: {error})"
+                    )
+                };
+                tx.execute(
+                    "UPDATE wake_outbox
+                     SET ack_sync_status='failed_permanent',
+                         ack_sync_attempts=?2,
+                         ack_sync_next_attempt_at=NULL,
+                         ack_sync_last_error=?3,
+                         updated_at=?4
+                     WHERE id=?1 AND ack_sync_status='pending'",
+                    params![outbox_id, next_attempts, expired_err, at],
+                )?;
+            } else {
+                let next_retry = at + wake::backoff_seconds(next_attempts);
+                tx.execute(
+                    "UPDATE wake_outbox
+                     SET ack_sync_attempts=?2,
+                         ack_sync_next_attempt_at=?3,
+                         ack_sync_last_error=?4,
+                         updated_at=?5
+                     WHERE id=?1 AND ack_sync_status='pending'",
+                    params![outbox_id, next_attempts, next_retry, error, at],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_ack_permanent_failure(
+        &mut self,
+        outbox_id: i64,
+        error: &str,
+        at: i64,
+    ) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute(
+            "UPDATE wake_outbox
+             SET ack_sync_status='failed_permanent',
+                 ack_sync_attempts=ack_sync_attempts+1,
+                 ack_sync_next_attempt_at=NULL,
+                 ack_sync_last_error=?2,
+                 updated_at=?3
+             WHERE id=?1 AND ack_sync_status='pending'",
+            params![outbox_id, error, at],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn outbox_by_delivery(&self, delivery_id: i64) -> Result<Option<OutboxEntry>> {
@@ -499,11 +995,37 @@ impl Store {
                     reason: error,
                 });
             }
-            // Only skip on pre-export ACK or explicit watch removal when no prior
-            // attempt could have reached Agent Wake (attempts == 0). If attempts > 0,
-            // a prior send may have committed in Wake before a crash/lost reply, so
-            // retry idempotently with the same key to reconcile the durable receipt.
+            // Only skip on pre-export ACK, watch removal, or superseded authority epoch
+            // when no prior attempt could have reached Agent Wake (attempts == 0). If
+            // attempts > 0, a prior send may have committed in Wake before a crash/lost
+            // reply, so retry idempotently with the same key to reconcile the receipt.
             if entry.attempts == 0 {
+                if entry.requested_policy == wake::CUTOVER_POLICY {
+                    let current_auth = consumer_authority_from(&tx, &entry.consumer)?;
+                    let superseded = match current_auth {
+                        Some(auth) => {
+                            auth.authority != "wake" || auth.authority_epoch > entry.authority_epoch
+                        }
+                        None => true,
+                    };
+                    if superseded {
+                        let reason = "consumer rolled back to alerts authority before export";
+                        tx.execute(
+                            "UPDATE wake_outbox SET status='skipped', settled_at=?2, updated_at=?2, last_error=?3 WHERE id=?1",
+                            params![outbox_id, at, reason],
+                        )?;
+                        let updated = tx.query_row(
+                            &format!("{OUTBOX} WHERE id=?1"),
+                            [outbox_id],
+                            outbox_entry,
+                        )?;
+                        tx.commit()?;
+                        return Ok(OutboxAttemptAction::Skipped {
+                            entry: updated,
+                            reason: reason.into(),
+                        });
+                    }
+                }
                 let live: Option<(Option<i64>, Option<String>)> = tx
                     .query_row(
                         "SELECT d.acked, w.reason FROM deliveries d JOIN watches w ON w.id=d.watch_id WHERE d.id=?1",
@@ -620,6 +1142,30 @@ impl Store {
             ],
         )?;
         let updated = tx.query_row(&format!("{OUTBOX} WHERE id=?1"), [outbox_id], outbox_entry)?;
+        // If the authoritative Alerts delivery was already ACKed while this export was
+        // in-flight/reconciling, immediately queue durable ACK convergence into Agent Wake.
+        let already_acked: bool = tx
+            .query_row(
+                "SELECT acked IS NOT NULL FROM deliveries WHERE id=?1",
+                [updated.delivery_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        let updated = if already_acked && updated.ack_sync_status != AckSyncStatus::Synced {
+            tx.execute(
+                "UPDATE wake_outbox
+                 SET ack_sync_status='pending',
+                     ack_sync_armed_at=COALESCE(ack_sync_armed_at, ?2),
+                     ack_sync_next_attempt_at=?2,
+                     updated_at=?2
+                 WHERE id=?1",
+                params![outbox_id, at],
+            )?;
+            tx.query_row(&format!("{OUTBOX} WHERE id=?1"), [outbox_id], outbox_entry)?
+        } else {
+            updated
+        };
         tx.commit()?;
         Ok(updated)
     }
@@ -726,7 +1272,25 @@ impl Store {
         tx.execute("DELETE FROM targets WHERE id NOT IN (SELECT target_id FROM watches) AND id NOT IN (SELECT target_id FROM events)", [])?;
         let settled_cutoff = at - wake::OUTBOX_RETENTION;
         tx.execute(
-            "DELETE FROM wake_outbox WHERE status!='pending' AND settled_at IS NOT NULL AND settled_at<?1",
+            "UPDATE wake_outbox
+             SET ack_sync_status='failed_permanent',
+                 ack_sync_next_attempt_at=NULL,
+                 updated_at=?1,
+                 ack_sync_last_error=CASE
+                     WHEN ack_sync_last_error IS NULL OR ack_sync_last_error=''
+                         THEN 'ack sync retention exceeded before Agent Wake accepted ack'
+                     ELSE 'ack sync retention exceeded before Agent Wake accepted ack (last error: ' || ack_sync_last_error || ')'
+                 END
+             WHERE ack_sync_status='pending'
+               AND COALESCE(ack_sync_armed_at, created_at)<?2",
+            params![at, outbox_expire_cutoff],
+        )?;
+        tx.execute(
+            "DELETE FROM wake_outbox
+             WHERE status!='pending'
+               AND ack_sync_status!='pending'
+               AND settled_at IS NOT NULL
+               AND settled_at<?1",
             [settled_cutoff],
         )?;
         tx.commit()?;
@@ -957,13 +1521,48 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let active_watches = self.active(Some(to), at)?;
-        let new_unread = match after {
-            Some(cursor) if latest > cursor => tx.query_row(
-                "SELECT COUNT(*) FROM deliveries WHERE consumer=?1 AND acked IS NULL AND id>?2",
-                params![to, cursor],
-                |r| r.get(0),
-            )?,
-            _ => 0,
+        let consumer_auth = consumer_authority_from(&tx, to)?;
+        let wake_owned = consumer_auth
+            .as_ref()
+            .is_some_and(|row| row.authority == "wake");
+        let (
+            new_unread,
+            wake_authority,
+            authority_epoch,
+            freshness_watermark_delivery_id,
+            wake_target,
+        ) = if wake_owned {
+            let row = consumer_auth.expect("wake_owned implies consumer_auth");
+            let config = wake_config_from(&tx)?;
+            // Fence legacy Pi adapters (which wake only when new_unread > 0) while
+            // Agent Wake owns wake delivery for this consumer.
+            (
+                0,
+                Some("wake".to_owned()),
+                Some(row.authority_epoch),
+                Some(row.freshness_watermark_delivery_id),
+                Some(WakeTarget::from(&config)),
+            )
+        } else {
+            let watermark = consumer_auth
+                .as_ref()
+                .map_or(0, |row| row.freshness_watermark_delivery_id);
+            let new_unread = match after {
+                Some(cursor) => {
+                    let effective_after = cursor.max(watermark);
+                    if latest > effective_after {
+                        tx.query_row(
+                                "SELECT COUNT(*) FROM deliveries WHERE consumer=?1 AND acked IS NULL AND id>?2",
+                                params![to, effective_after],
+                                |r| r.get(0),
+                            )?
+                    } else {
+                        0
+                    }
+                }
+                None => 0,
+            };
+            (new_unread, None, None, None, None)
         };
         tx.commit()?;
         Ok(InboxSnapshot {
@@ -972,6 +1571,10 @@ impl Store {
             cursor: latest.max(after.unwrap_or_default()),
             new_unread,
             paused,
+            wake_authority,
+            authority_epoch,
+            freshness_watermark_delivery_id,
+            wake_target,
         })
     }
 
@@ -1014,6 +1617,19 @@ impl Store {
                 )? > 0,
                 "delivery {id} not found for this consumer"
             );
+            tx.execute(
+                "UPDATE wake_outbox
+                 SET ack_sync_status='pending',
+                     ack_sync_armed_at=COALESCE(ack_sync_armed_at, ?2),
+                     ack_sync_next_attempt_at=?2,
+                     updated_at=?2
+                 WHERE delivery_id=?1
+                   AND status='delivered'
+                   AND wake_store_incarnation_id IS NOT NULL
+                   AND wake_delivery_id IS NOT NULL
+                   AND ack_sync_status != 'synced'",
+                params![id, at],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -1068,7 +1684,14 @@ impl Store {
             return Ok(SaveOutcome::default());
         }
         let wake_config = wake_config_from(&tx)?;
-        let store_incarnation = if wake_config.enabled {
+        let wake_consumers: std::collections::HashMap<String, WakeConsumerAuthority> =
+            wake_consumers_from(&tx)?
+                .into_iter()
+                .map(|row| (row.consumer.clone(), row))
+                .collect();
+        let any_cutover = wake_consumers.values().any(|row| row.authority == "wake");
+        let global_authority_epoch = wake_authority_from(&tx)?.authority_epoch;
+        let store_incarnation = if wake_config.enabled || any_cutover {
             Some(store_incarnation_from(&tx)?)
         } else {
             None
@@ -1156,41 +1779,58 @@ impl Store {
                         if scripted {
                             scripts.push(delivery_id);
                         } else if let Some(incarnation) = &store_incarnation {
-                            let wake_consumer = wake::shadow_consumer(
-                                &wake_config.consumer_prefix,
-                                &watch_consumer,
-                            )?;
-                            let idem_key =
-                                wake::idempotency_key(incarnation, delivery_id, &wake_consumer);
-                            let payload = wake::build_event_payload(wake::PayloadContext {
-                                store_incarnation: incarnation,
-                                delivery_id,
-                                watch_id: id,
-                                event_id: event,
-                                consumer: &watch_consumer,
-                                target: &job.target,
-                                fact,
-                                observed_at: at,
-                            });
-                            let queued = tx.execute(
-                                "INSERT OR IGNORE INTO wake_outbox(
-                                     delivery_id, watch_id, event_id, consumer, wake_consumer,
-                                     idempotency_key, requested_policy, payload, status,
-                                     attempts, next_attempt_at, created_at, updated_at
-                                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'pending',0,?9,?9,?9)",
-                                params![
-                                    delivery_id,
-                                    id,
-                                    event,
-                                    watch_consumer,
-                                    wake_consumer,
-                                    idem_key,
+                            let target_plan = match wake_consumers.get(&watch_consumer) {
+                                Some(row) if row.authority == "wake" => Some((
+                                    wake::consumer_id_for_cutover(&watch_consumer)?,
+                                    wake::CUTOVER_POLICY,
+                                    row.authority_epoch,
+                                )),
+                                _ if wake_config.enabled => Some((
+                                    wake::shadow_consumer(
+                                        &wake_config.consumer_prefix,
+                                        &watch_consumer,
+                                    )?,
                                     wake::HARD_POLICY,
-                                    serde_json::to_string(&payload)?,
-                                    at,
-                                ],
-                            )?;
-                            wake_enqueued += queued;
+                                    global_authority_epoch,
+                                )),
+                                _ => None,
+                            };
+                            if let Some((wake_consumer, requested_policy, authority_epoch)) =
+                                target_plan
+                            {
+                                let idem_key =
+                                    wake::idempotency_key(incarnation, delivery_id, &wake_consumer);
+                                let payload = wake::build_event_payload(wake::PayloadContext {
+                                    store_incarnation: incarnation,
+                                    delivery_id,
+                                    watch_id: id,
+                                    event_id: event,
+                                    consumer: &watch_consumer,
+                                    target: &job.target,
+                                    fact,
+                                    observed_at: at,
+                                });
+                                let queued = tx.execute(
+                                    "INSERT OR IGNORE INTO wake_outbox(
+                                         delivery_id, watch_id, event_id, consumer, wake_consumer,
+                                         idempotency_key, requested_policy, authority_epoch, payload,
+                                         status, attempts, next_attempt_at, created_at, updated_at
+                                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'pending',0,?10,?10,?10)",
+                                    params![
+                                        delivery_id,
+                                        id,
+                                        event,
+                                        watch_consumer,
+                                        wake_consumer,
+                                        idem_key,
+                                        requested_policy,
+                                        authority_epoch,
+                                        serde_json::to_string(&payload)?,
+                                        at,
+                                    ],
+                                )?;
+                                wake_enqueued += queued;
+                            }
                         }
                     }
                 }
@@ -1534,7 +2174,7 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        db.set_wake_config(&cfg, 90).unwrap();
+        db.set_wake_config(&cfg, false, 90).unwrap();
 
         let t = target();
         db.add(
@@ -1588,7 +2228,7 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        db.set_wake_config(&cfg, 90).unwrap();
+        db.set_wake_config(&cfg, false, 90).unwrap();
 
         let t = target();
         db.add(
@@ -1659,7 +2299,7 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        db.set_wake_config(&cfg, 90).unwrap();
+        db.set_wake_config(&cfg, false, 90).unwrap();
 
         let t = target();
         db.add(
@@ -1790,7 +2430,7 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        db.set_wake_config(&cfg, 90).unwrap();
+        db.set_wake_config(&cfg, false, 90).unwrap();
         assert!(!db.has_active_wake_outbox().unwrap());
 
         let t = target();
@@ -1860,7 +2500,7 @@ mod tests {
 
         // Updating wake config makes backed-off rows immediately due.
         cfg.binary = "/fixed/agent-wake".into();
-        db.set_wake_config(&cfg, 180).unwrap();
+        db.set_wake_config(&cfg, false, 180).unwrap();
         assert_eq!(db.due_outbox(180, false, 10).unwrap().len(), 2);
 
         // Disabling wake export or pausing clears active outbox liveness.
@@ -1869,7 +2509,7 @@ mod tests {
         db.set_pause(false).unwrap();
         assert!(db.has_active_wake_outbox().unwrap());
         cfg.enabled = false;
-        db.set_wake_config(&cfg, 181).unwrap();
+        db.set_wake_config(&cfg, false, 181).unwrap();
         assert!(!db.has_active_wake_outbox().unwrap());
 
         // Expiry preserves BOTH the expiry reason and the prior failure diagnostic.
@@ -1884,5 +2524,359 @@ mod tests {
             assert!(err.contains("outbox retention exceeded"), "got {err}");
             assert!(err.contains("binary missing"), "got {err}");
         }
+    }
+
+    #[test]
+    fn per_consumer_cutover_fences_snapshots_preserves_backlog_converges_acks_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(&dir.path().join("watch.sqlite3")).unwrap();
+        let pr = Target {
+            id: "PR_cut".into(),
+            owner: "acme".into(),
+            repo: "demo".into(),
+            kind: TargetKind::Pull { number: 7 },
+        };
+        db.add(
+            &pr,
+            "acme/demo#7",
+            Subscription::new("pi:alpha", Some(500), Until::Terminal, &[]),
+            100,
+        )
+        .unwrap();
+        db.add(
+            &pr,
+            "acme/demo#7",
+            Subscription::new("pi:beta", Some(500), Until::Terminal, &[]),
+            100,
+        )
+        .unwrap();
+
+        // Pre-cutover historical delivery for both consumers (unread backlog).
+        let job = db.jobs(101).unwrap().remove(0);
+        let pre = Fact {
+            key: "comment:pre".into(),
+            kind: EventKind::CommentCreated,
+            source_at: Some(105),
+            node_id: None,
+            details: value!({"author": "alice"}),
+        };
+        db.save(&job, vec![pre], None, false, 110).unwrap();
+        let alpha_pre = db.inbox("pi:alpha", 0, 10, false).unwrap()[0].id;
+        let beta_pre = db.inbox("pi:beta", 0, 10, false).unwrap()[0].id;
+
+        // Cut over ONLY pi:alpha onto Agent Wake (shadow export stays disabled).
+        let wake_cfg = WakeConfig {
+            enabled: false,
+            binary: "/usr/local/bin/agent-wake".into(),
+            state_dir: Some("/tmp/wake-test".into()),
+            profile: "testprof".into(),
+            ..WakeConfig::default()
+        };
+        let cut_status = db
+            .cutover_consumer("pi:alpha", Some(&wake_cfg), false, 10, 120)
+            .unwrap();
+        assert_eq!(cut_status["authority"]["authority"], "mixed");
+        assert_eq!(cut_status["consumer"]["authority"], "wake");
+        assert_eq!(cut_status["consumer"]["authority_epoch"], 1);
+        assert_eq!(
+            cut_status["consumer"]["freshness_watermark_delivery_id"],
+            alpha_pre
+        );
+
+        // Pre-cutover unread backlog is NOT backfilled to outbox, remains unread in Alerts,
+        // and snapshot fences old Pi (new_unread == 0) while exposing wake_authority/wake_target.
+        assert!(db.outbox_list(None, None, 10).unwrap().is_empty());
+        let alpha_snap = db.snapshot("pi:alpha", 121, Some(0)).unwrap();
+        assert_eq!(alpha_snap.unread, 1);
+        assert_eq!(alpha_snap.new_unread, 0);
+        assert_eq!(alpha_snap.wake_authority.as_deref(), Some("wake"));
+        assert_eq!(alpha_snap.authority_epoch, Some(1));
+        assert_eq!(
+            alpha_snap.wake_target.as_ref().map(|t| t.profile.as_str()),
+            Some("testprof")
+        );
+
+        // pi:beta is untouched (stays on alerts authority with exact legacy snapshot shape).
+        let beta_snap = db.snapshot("pi:beta", 121, Some(0)).unwrap();
+        assert_eq!(beta_snap.unread, 1);
+        assert_eq!(beta_snap.new_unread, 1);
+        assert!(beta_snap.wake_authority.is_none());
+        assert!(beta_snap.wake_target.is_none());
+
+        // New post-cutover event enqueues wake_if_open ONLY for pi:alpha (exact consumer ID).
+        let job = db.jobs(125).unwrap().remove(0);
+        let post = Fact {
+            key: "ci:fail:1".into(),
+            kind: EventKind::CheckFailed,
+            source_at: Some(125),
+            node_id: None,
+            details: value!({"name": "test"}),
+        };
+        let saved = db.save(&job, vec![post], None, false, 130).unwrap();
+        assert_eq!(saved.wake_enqueued, 1);
+        assert!(db.has_active_wake_outbox().unwrap());
+
+        let rows = db.outbox_list(None, None, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].consumer, "pi:alpha");
+        assert_eq!(rows[0].wake_consumer, "pi:alpha");
+        assert_eq!(rows[0].requested_policy, wake::CUTOVER_POLICY);
+        assert_eq!(rows[0].authority_epoch, 1);
+
+        // Simulate Wake delivery receipt, then authoritative Alerts ACK arms ack_sync_status=pending.
+        assert!(matches!(
+            db.prepare_outbox_attempt(rows[0].id, 131, false).unwrap(),
+            OutboxAttemptAction::Send(_)
+        ));
+        let receipt = WakeReceipt {
+            store_incarnation_id: "wake_inc_1".into(),
+            delivery_id: 99,
+            event_id: "ev_99".into(),
+            producer_namespace: "agent-pr-alerts".into(),
+            requested_policy: wake::CUTOVER_POLICY.into(),
+            effective_policy: wake::CUTOVER_POLICY.into(),
+            canonical_sha256: "abc".into(),
+            duplicate: false,
+            quarantine_reason: None,
+        };
+        let delivered = db
+            .record_outbox_delivered(rows[0].id, &receipt, 132)
+            .unwrap();
+        assert_eq!(delivered.ack_sync_status, wake::AckSyncStatus::None);
+
+        db.ack(&[rows[0].delivery_id], "pi:alpha", 133).unwrap();
+        let due_acks = db.due_ack_syncs(133, false, 10).unwrap();
+        assert_eq!(due_acks.len(), 1);
+        assert_eq!(due_acks[0].wake_delivery_id, Some(99));
+        assert!(db.has_active_wake_outbox().unwrap());
+
+        db.record_ack_synced(rows[0].id, 134).unwrap();
+        assert!(db.due_ack_syncs(135, false, 10).unwrap().is_empty());
+        assert!(!db.has_active_wake_outbox().unwrap());
+
+        // Roll back pi:alpha: bumps epoch, advances watermark, preserves backlog without replay.
+        let rolled = db.rollback_consumer(Some("pi:alpha"), 140).unwrap();
+        assert_eq!(rolled["authority"]["authority"], "alerts");
+        assert_eq!(rolled["consumer"]["authority"], "alerts");
+        assert_eq!(rolled["consumer"]["authority_epoch"], 2);
+        assert_eq!(
+            rolled["consumer"]["freshness_watermark_delivery_id"],
+            rows[0].delivery_id
+        );
+
+        // Historical unread item (alpha_pre) is STILL unread, and NOT replayed as new_unread!
+        let post_rb_snap = db.snapshot("pi:alpha", 141, Some(0)).unwrap();
+        assert_eq!(post_rb_snap.unread, 1);
+        assert_eq!(post_rb_snap.new_unread, 0);
+        assert!(post_rb_snap.wake_authority.is_none());
+
+        // A fresh post-rollback event IS reported as new_unread on Alerts and NOT sent to Wake!
+        let job = db.jobs(145).unwrap().remove(0);
+        let after_rb = Fact {
+            key: "comment:after_rb".into(),
+            kind: EventKind::CommentCreated,
+            source_at: Some(145),
+            node_id: None,
+            details: value!({"author": "bob"}),
+        };
+        let saved_after = db.save(&job, vec![after_rb], None, false, 150).unwrap();
+        assert_eq!(saved_after.wake_enqueued, 0);
+        let fresh_snap = db.snapshot("pi:alpha", 151, Some(0)).unwrap();
+        assert_eq!(fresh_snap.unread, 2);
+        assert_eq!(fresh_snap.new_unread, 1);
+        assert_eq!(db.inbox("pi:beta", 0, 10, false).unwrap()[0].id, beta_pre);
+    }
+
+    #[test]
+    fn ack_sync_expires_after_30_days_despite_retries_and_rollback_releases_keepalive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(&dir.path().join("state.db")).unwrap();
+        let pr = Target {
+            id: "PR_expiry".into(),
+            owner: "acme".into(),
+            repo: "demo".into(),
+            kind: TargetKind::Pull { number: 8 },
+        };
+        db.add(
+            &pr,
+            "acme/demo#8",
+            Subscription::new("pi:alpha", Some(500), Until::Terminal, &[]),
+            100,
+        )
+        .unwrap();
+        let cfg = WakeConfig {
+            enabled: false,
+            binary: "/usr/local/bin/agent-wake".into(),
+            state_dir: Some("/tmp/wake-expiry".into()),
+            profile: "exp".into(),
+            ..WakeConfig::default()
+        };
+        db.cutover_consumer("pi:alpha", Some(&cfg), false, 10, 110)
+            .unwrap();
+
+        let job = db.jobs(115).unwrap().remove(0);
+        let fact = Fact {
+            key: "comment:exp1".into(),
+            kind: EventKind::CommentCreated,
+            source_at: Some(115),
+            node_id: None,
+            details: value!({"author": "alice"}),
+        };
+        db.save(&job, vec![fact], None, false, 120).unwrap();
+        let row = db.outbox_list(None, None, 10).unwrap().remove(0);
+        assert!(matches!(
+            db.prepare_outbox_attempt(row.id, 121, false).unwrap(),
+            OutboxAttemptAction::Send(_)
+        ));
+        let receipt = WakeReceipt {
+            store_incarnation_id: "wake_inc_exp".into(),
+            delivery_id: 1,
+            event_id: "ev_1".into(),
+            producer_namespace: "agent-pr-alerts".into(),
+            requested_policy: wake::CUTOVER_POLICY.into(),
+            effective_policy: wake::CUTOVER_POLICY.into(),
+            canonical_sha256: "abc".into(),
+            duplicate: false,
+            quarantine_reason: None,
+        };
+        db.record_outbox_delivered(row.id, &receipt, 122).unwrap();
+
+        // Arm ACK sync at t=200; while consumer is cut over, keepalive is true.
+        db.ack(&[row.delivery_id], "pi:alpha", 200).unwrap();
+        assert!(db.has_active_wake_outbox().unwrap());
+
+        // Retry every 300s across 30 days: updated_at advances on every retry,
+        // yet ack_sync_armed_at stays pinned at 200, so prune() MUST expire it at day 31.
+        let mut t = 200;
+        let stop_before_expiry = 200 + wake::OUTBOX_MAX_AGE - 300;
+        while t <= stop_before_expiry {
+            db.record_ack_retryable(row.id, "agent-wake unavailable", t)
+                .unwrap();
+            t += 300;
+        }
+        assert_eq!(
+            db.outbox_by_delivery(row.delivery_id)
+                .unwrap()
+                .unwrap()
+                .ack_sync_status,
+            wake::AckSyncStatus::Pending
+        );
+
+        // A retry after 30 days expires deterministically even before prune().
+        db.record_ack_retryable(
+            row.id,
+            "agent-wake unavailable",
+            200 + wake::OUTBOX_MAX_AGE + 1,
+        )
+        .unwrap();
+        let expired = db.outbox_by_delivery(row.delivery_id).unwrap().unwrap();
+        assert_eq!(
+            expired.ack_sync_status,
+            wake::AckSyncStatus::FailedPermanent
+        );
+        assert!(
+            expired
+                .ack_sync_last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("ack sync retention exceeded")
+        );
+        assert!(!db.has_active_wake_outbox().unwrap());
+
+        // prune() also expires and removes rows that were retried right up to day 30.
+        let after_31_days = 200 + wake::OUTBOX_MAX_AGE + DAY;
+        db.prune(after_31_days).unwrap();
+        assert!(db.outbox_by_delivery(row.delivery_id).unwrap().is_none());
+        assert!(!db.has_active_wake_outbox().unwrap());
+
+        // Also verify rollback --all immediately releases keepalive even while an ACK sync is pending!
+        db.add(
+            &pr,
+            "acme/demo#8",
+            Subscription::new("pi:alpha", Some(500), Until::Terminal, &[]),
+            after_31_days + 1,
+        )
+        .unwrap();
+        let job2 = db.jobs(after_31_days + 1).unwrap().remove(0);
+        let fact2 = Fact {
+            key: "comment:exp2".into(),
+            kind: EventKind::CommentCreated,
+            source_at: Some(after_31_days + 1),
+            node_id: None,
+            details: value!({"author": "bob"}),
+        };
+        db.save(&job2, vec![fact2], None, false, after_31_days + 2)
+            .unwrap();
+        let row2 = db
+            .outbox_list(Some(OutboxStatus::Pending), None, 10)
+            .unwrap()
+            .remove(0);
+        assert!(matches!(
+            db.prepare_outbox_attempt(row2.id, after_31_days + 3, false)
+                .unwrap(),
+            OutboxAttemptAction::Send(_)
+        ));
+        db.record_outbox_delivered(
+            row2.id,
+            &WakeReceipt {
+                delivery_id: 2,
+                event_id: "ev_2".into(),
+                ..receipt
+            },
+            after_31_days + 4,
+        )
+        .unwrap();
+        db.ack(&[row2.delivery_id], "pi:alpha", after_31_days + 5)
+            .unwrap();
+        assert!(db.has_active_wake_outbox().unwrap());
+
+        db.rollback_consumer(None, after_31_days + 6).unwrap();
+        assert!(
+            !db.has_active_wake_outbox().unwrap(),
+            "daemon must idle-exit once all consumers are rolled back and shadow export is off"
+        );
+    }
+
+    #[test]
+    fn retarget_refused_while_consumer_cut_over_unless_explicitly_forced() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(&dir.path().join("state.db")).unwrap();
+        let first_cfg = WakeConfig {
+            enabled: false,
+            binary: "/usr/local/bin/agent-wake".into(),
+            state_dir: Some("/tmp/wake-a".into()),
+            profile: "prof-a".into(),
+            ..WakeConfig::default()
+        };
+        db.cutover_consumer("pi:alpha", Some(&first_cfg), false, 10, 100)
+            .unwrap();
+
+        // Cutting over a second consumer to the SAME target succeeds without --retarget.
+        db.cutover_consumer("pi:beta", Some(&first_cfg), false, 10, 101)
+            .unwrap();
+
+        // Attempting to change target via cutover or wake enable without --retarget fails closed.
+        let other_cfg = WakeConfig {
+            state_dir: Some("/tmp/wake-b".into()),
+            profile: "prof-b".into(),
+            ..first_cfg.clone()
+        };
+        let cut_err = db
+            .cutover_consumer("pi:gamma", Some(&other_cfg), false, 10, 102)
+            .unwrap_err();
+        assert!(cut_err.to_string().contains("--retarget"));
+        assert!(cut_err.to_string().contains("pi:alpha"));
+
+        let shadow_cfg = WakeConfig {
+            enabled: true,
+            ..other_cfg.clone()
+        };
+        let enable_err = db.set_wake_config(&shadow_cfg, false, 103).unwrap_err();
+        assert!(enable_err.to_string().contains("--retarget"));
+
+        // Explicit --retarget succeeds.
+        db.cutover_consumer("pi:gamma", Some(&other_cfg), true, 10, 104)
+            .unwrap();
+        assert_eq!(db.wake_config().unwrap().profile, "prof-b");
     }
 }
