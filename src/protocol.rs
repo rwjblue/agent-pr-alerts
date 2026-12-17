@@ -156,6 +156,19 @@ pub enum Request {
     Stop,
     WakeConfigure {
         config: WakeConfig,
+        #[serde(default)]
+        retarget: bool,
+    },
+    WakeCutover {
+        consumer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config: Option<WakeConfig>,
+        #[serde(default)]
+        retarget: bool,
+    },
+    WakeRollback {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consumer: Option<String>,
     },
     WakeDrain {
         #[serde(default, skip_serializing_if = "Option::is_none")]

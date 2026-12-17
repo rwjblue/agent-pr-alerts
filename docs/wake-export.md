@@ -1,51 +1,75 @@
-# Agent Wake durable shadow outbox
+# Agent Wake integration: shadow outbox and per-consumer cutover
 
-Agent PR Alerts can export newly committed non-script alerts into a separate [Agent Wake](https://github.com/rwjblue/agent-wake) store through a local, durable, reversible SQLite outbox (`wake_outbox`, schema v5).
+Agent PR Alerts integrates with [Agent Wake](https://github.com/rwjblue/agent-wake) across two reversible stages built on `watch.sqlite3` (`wake_outbox`, `wake_authority`, and `wake_consumers`, schema v6):
+
+1. **Shadow export (`wake enable`):** exports newly committed non-script alerts to isolated `shadow:<consumer>` recipients with `policy: "inbox_only"` while Agent PR Alerts remains wake authority.
+2. **Per-consumer cutover (`wake cutover`):** transfers wake delivery for a chosen consumer onto Agent Wake (`policy: "wake_if_open"`, exact `consumer_id`) while preserving existing watches, unread backlog, and offline-capable rollback (`wake rollback`).
 
 ## Store boundary and one-way dependency
 
-- **Separate SQLite stores:** Agent PR Alerts owns `watch.sqlite3` (watches, GitHub poll checkpoints, events, per-consumer deliveries, and `wake_outbox`). Agent Wake owns its own state directory and inbox database.
-- **CLI-only handoff:** Agent PR Alerts never reads or writes Agent Wake's SQLite files and never imports Agent Wake internals. Every handoff runs `agent-wake [--state-dir <DIR>] --profile <PROFILE> --producer <NS> wire` (or `--as-producer <PROFILE>` when configured) using Agent Wake's `cli_direct` v1 `events.publish` protocol.
-- **Sanitized child environment:** The exporter strips `GH_TOKEN`, `GITHUB_TOKEN`, and `AGENT_PR_ALERTS_TOKEN` before spawning `agent-wake`, and passes only opaque GitHub metadata references (no comment/review bodies, no tokens).
+- **Strict one-way dependency:** `agent-pr-alerts` depends on `agent-wake`, never the reverse. Generic Agent Wake timers and wake flows continue to work with zero GitHub credentials (`GH_TOKEN`, `GITHUB_TOKEN`, `AGENT_PR_ALERTS_TOKEN`).
+- **Separate SQLite stores:** Agent PR Alerts owns `watch.sqlite3` (watches, GitHub poll checkpoints, events, deliveries, `wake_outbox`, `wake_authority`, `wake_consumers`). Agent Wake owns its own state directory and SQLite store.
+- **CLI-only handoff:** Agent PR Alerts and its Pi extension never read or write Agent Wake's SQLite files directly and never import Agent Wake internals. Every handoff invokes `agent-wake [--state-dir <DIR>] --profile <PROFILE> wire` over Agent Wake's versioned `protocol_version: 1` CLI wire contract.
+- **Operator authority scope:** The Pi extension invokes `agent-wake wire` under the local user's operator authority (without `--as-adapter`), matching local single-user trust on the same machine where `agent-pr-alerts` and Pi already run. Both Rust and Pi invoke the resolved absolute `agent-wake` binary path persisted at `wake cutover` (without following symlinks, preserving `mise` shims, Homebrew, and Nix wrapper links).
+- **Sanitized child environment:** Both the Rust CLI exporter and the Pi extension strip `GH_TOKEN`, `GITHUB_TOKEN`, and `AGENT_PR_ALERTS_TOKEN` before spawning `agent-wake`, and pass only opaque GitHub metadata references (no comment/review bodies, no tokens).
 
-## Single authority epoch and no-double-wake invariants
+## Single authoritative read state and ACK convergence
 
-During shadow export, Agent PR Alerts remains the sole authoritative wake and ACK owner (`wake_authority.authority = 'alerts'`, `authority_epoch = 1`):
+- **Authoritative read state:** `watch.sqlite3` (`deliveries.acked`) remains the single source of truth for PR alert read/ACK state across cutover, mixed-version operation, and rollback. Historical unread feedback stays readable via `events inbox` / `agent_pr_inbox` even if it was never exported to Agent Wake.
+- **Durable mapping:** `wake_outbox` durably maps each exported `(delivery_id, wake_consumer)` to `(wake_store_incarnation_id, wake_delivery_id, wake_event_id)` plus ACK convergence state (`ack_sync_status`: `none` | `pending` | `synced` | `failed_permanent`).
+- **Legacy CLI ACK and Pi ACK convergence:** Whenever a delivery is ACKed in Agent PR Alerts (`events ack` or `agent_pr_ack` in Pi), Alerts commits `deliveries.acked = 1` immediately and arms `ack_sync_status = 'pending'` on any delivered `wake_outbox` row. The background exporter (and `wake drain`) converges the ACK into Agent Wake via `events.ack`.
+- **Offline outage resilience:** If Agent Wake is offline when the user ACKs in Agent PR Alerts, the local ACK still succeeds immediately; `ack_sync_status = 'pending'` retries with bounded backoff (`2s`–`300s`) and converges once Agent Wake is reachable again. Pending ACK syncs record `ack_sync_armed_at` when first armed and expire to `failed_permanent` after 30 days (`OUTBOX_MAX_AGE`) regardless of retry attempts, and pending ACK syncs no longer hold the daemon open once all consumers are rolled back and shadow export is disabled. If a delivery is ACKed locally while its initial publish is still in flight, recording the publish receipt immediately arms `ack_sync_status = 'pending'` so the convergence is never lost.
 
-1. **Hard `inbox_only` ceiling:** Schema v5 constrains `wake_outbox.requested_policy IN ('inbox_only')`, and the exporter always sends `"policy": "inbox_only"` so Agent Wake records the event without waking or interrupting any live session. Under default `--producer <NS>` mode, this ceiling is enforced on the Alerts side; passing `--as-producer <PROFILE>` lets Agent Wake also enforce registered-producer policy ceilings and allowlists on its side (note that Agent Wake's current `allowed_consumers` list is exact-match, so dynamic `shadow:<consumer>` names require prefix allowlist or per-producer ceiling support in Agent Wake before `#59` cutover).
-2. **Isolated shadow recipients:** Every exported consumer is prefixed (default `shadow:<consumer>`, bounded to 128 bytes with a deterministic SHA-256 suffix for long consumer names) so shadow inbox rows never collide with active consumers or legacy Pi sessions.
-3. **Never ACKs Alerts deliveries:** Recording a Wake delivery receipt updates only `wake_outbox`; `deliveries.acked` remains owned exclusively by Alerts consumers.
-4. **Script watches stay local:** `--script` watches (`script:sha256:...`) are excluded from `wake_outbox` and continue using the bounded in-memory script dispatcher.
+## Per-consumer fenced cutover and policy ceiling
 
-## Atomic enqueue, crash recovery, and idempotency
+- **Preflight & absolute binary resolution:** `agent-pr-alerts wake cutover --consumer <CONSUMER>` resolves `--binary` to an absolute lexical path (without following symlinks, preserving `mise`/Homebrew/Nix shims) and probes `agent-wake wire` (`status`) first. If `agent-wake` is missing, unreachable, unhealthy, or speaks an unsupported `protocol_version`, cutover fails closed with zero state change.
+- **Guard against silent global retargeting:** While any consumer is cut over (`authority = 'wake'`), running `wake cutover` or `wake enable` with a different `--binary`, `--state-dir`, or `--profile` fails closed unless `--retarget` is explicitly passed (or existing consumers are rolled back first), preventing accidental stranding of already-cut-over consumers.
+- **Single authority epoch per consumer:** Each consumer has an explicit `wake_consumers` row with `authority` (`alerts` or `wake`), monotonically increasing `authority_epoch`, and `freshness_watermark_delivery_id` frozen at cutover/rollback.
+  - When `authority = 'wake'`, `Store::save` enqueues new non-script deliveries into `wake_outbox` with `wake_consumer = <consumer>` and `requested_policy = 'wake_if_open'`.
+  - `Store::snapshot` returns `new_unread = 0` alongside `wake_authority: "wake"`, `authority_epoch`, `freshness_watermark_delivery_id`, and `wake_target` (`binary`, optional `state_dir`, `profile`).
+  - Pre-cutover unread items stay preserved in `watch.sqlite3` without replaying wakes.
+- **Closed chats never launch:** Schema v6 constrains `wake_outbox.requested_policy IN ('inbox_only', 'wake_if_open')`, and `resume_if_closed` is rejected everywhere. Alerts arriving while a PR chat is closed stay in the inbox until the chat reopens and inspects unread feedback.
+- **Script watches stay local:** `--script` watches (`script:sha256:...`) never enter `wake_outbox`.
 
-When `wake enable` is active, `Store::save` inserts each newly committed non-script delivery and its `wake_outbox` row in the same SQLite transaction.
+## Pi extension under Agent Wake authority
 
-- **Idempotency key:** `pr-alerts:<store_incarnation>:delivery:<delivery_id>:<wake_consumer>` (at most ~207 bytes, within Agent Wake's 256-byte limit because `wake_consumer` is capped at 128 bytes). `store_incarnation` is generated once in `metadata` during migration and can be rotated with `agent-pr-alerts wake rotate-incarnation` after restoring an older backup so reissued `deliveries` IDs do not collide with prior Agent Wake receipts (`idempotency_conflict`). Already-enqueued outbox rows keep their frozen key.
-- **Crash before Wake commit & bounded outage liveness:** The outbox row stays `pending` and retries with bounded exponential backoff (`2s`–`300s`). While wake export is enabled and pending rows remain, the Alerts daemon stays running even after all watches end (including after a terminal `merged`/`closed` event) until the outbox drains or reaches the 30-day `OUTBOX_MAX_AGE` expiry ceiling, after which it idle-exits normally. Reconfiguring via `wake enable` immediately resets backoff for pending rows.
-- **Ordering and at-least-once retries:** Due rows and `wake drain` attempts are ordered by outbox `id` (chronological source delivery order). When an earlier row is temporarily backed off while a newer row is immediately due, delivery is at-least-once and the newer row may land first; once both are due (or during outage recovery / `wake drain`), source order is preserved.
-- **Version skew recovery:** Protocol or schema version-skew replies (`protocol_version != 1`, `unsupported_protocol_version`, `unsupported_schema_version`) remain retryable so pending rows recover automatically once the `agent-wake` binary is upgraded.
-- **Crash after Wake commit, before Alerts receipt commit:** The next retry resends the exact same `idempotency_key`; Agent Wake deduplicates it and returns `duplicate: true` with the original Wake `delivery_id`/`event_id`, which Alerts records as `delivered` with zero duplicate Wake events.
+When `events snapshot` reports `wake_authority: "wake"` with a valid `wake_target`:
 
-## Pre-export ACK and watch-removal gates
+- Pi releases any legacy `pi-wake-*.sqlite3` lease and never creates legacy `pi-wake-*` files for the cut-over consumer.
+- Pi attaches to Agent Wake (`session.attach` with `attach_mode: "reconnect"` on `/reload`, `"ordinary_reopen"` otherwise), heartbeats, enforces every local safety guard (editor draft, busy turn, queued input, prompt preflight, UI dialog, no model, consumer-switch reopen fence, host idle reservation, cooldown), defers via `wake.defer`, claims via `wake.claim`, suppresses verified self-comment echoes via `wake.release_unsent` after ACKing Alerts + Wake, marks dispatching (`wake.mark_dispatching`), runs a zero-await synchronous post-await revalidation right before `pi.sendMessage` (`customType: "agent-wake:notice"`), filters foreign/forked notices in `context`, confirms via `wake.confirm` (`payload_marker_observed`) in `before_provider_request`, and reports `wake.turn_settled` + `session.stop` (on abort) in `agent_settled`.
+- **Fail closed when Agent Wake is unavailable:** If Agent Wake becomes offline, corrupted, or version-skewed while a consumer is cut over, Pi pauses automatic wakes (`wake state unavailable`) and never falls back to legacy `pi-wake-*` files. Alert tools (`agent_pr_inbox`, `agent_pr_ack`, `agent_pr_watch`, `agent_pr_unwatch`) and `/agent-pr-alerts` commands continue working against `watch.sqlite3`.
+- **Pi operator commands:**
+  - `/agent-pr-alerts wake status` — inspects local wake authority, attachment lease role, stop state, and interrupted attempts.
+  - `/agent-pr-alerts wake recover <attempt_id> dismiss|retry [--verified-old-sender-stopped]` — runs Agent Wake recovery (`wake.recover`) for an interrupted wake attempt. `retry` requires `--verified-old-sender-stopped` (or interactive confirmation) before requeuing.
 
-- **Pre-export ACK (`attempts == 0`):** If a delivery is already ACKed in Alerts before any Wake publish attempt (including Pi self-comment echo ACKs and manual `events ack`), the exporter marks the outbox row `skipped` without publishing to Wake. Note that during shadow mode this gate is advisory/best-effort because the background exporter wakes immediately after commit and typically wins the race against an out-of-band ACK; this is safe in shadow mode because nothing wakes. Before active wake cutover (`#59`), self-comment echo suppression must be enforced before dispatch (for example via an Alerts-side echo classifier or policy decided at enqueue time, or a held-back dispatch window).
-- **Removed watch (`attempts == 0`):** If the watch was explicitly removed (`reason = 'removed'`) before the first attempt, the row is marked `skipped`.
-- **Terminal watches (`closed`, `merged`, `expired`):** Terminal alerts are still exported so final lifecycle notifications are never dropped.
-- **Ambiguous retry (`attempts > 0`):** Once an attempt has started, retries reconcile idempotently against Wake even if the user ACKed locally afterward.
+## Rollback and compatibility matrix
 
-## Retention, 7-day prune protection, and 30-day bounded outage
+| Combination / Condition | Expected Behavior |
+|---|---|
+| **Old Pi × New CLI (consumer on `alerts` or rolled back)** | `events snapshot` emits the exact legacy 5-key JSON (`unread`, `active_watches`, `cursor`, `new_unread`, `paused`). Legacy Pi continues working unchanged. |
+| **Old Pi × New CLI (consumer on `wake`)** | `events snapshot` returns `new_unread = 0` (while keeping accurate `unread` and `cursor`). Old Pi cannot double-wake because `new_unread` is fenced to `0`, while manual `agent_pr_inbox` / `agent_pr_ack` continue working. |
+| **New Pi × Old CLI (pre-v6)** | `events snapshot` omits `wake_authority`; New Pi stays on legacy Alerts wake behavior without requiring Agent Wake. |
+| **New Pi × New CLI (consumer on `wake`)** | New Pi delegates wake leases, guards, claims, confirmation, and Stop state to Agent Wake (`agent-wake:notice`, citing exact Agent PR Alerts delivery IDs plus `agent_pr_inbox` / `agent_pr_ack`), never creates `pi-wake-*` files, and ACKs converge from `watch.sqlite3` to Agent Wake. |
+| **Mixed views on one cut-over consumer (Old Pi + New Pi)** | Old Pi is fenced by `new_unread = 0`; only New Pi views attach to Agent Wake, where one owner holds the session lease and standby views wait for detach/expiry promotion. Zero double wakes. |
+| **Agent Wake absent / offline / incompatible at cutover** | `wake cutover` preflight fails closed before mutating `wake_consumers` or `wake_authority`. |
+| **Agent Wake offline after cutover** | Outbox rows and pending ACK syncs stay durable in `watch.sqlite3` and retry with bounded backoff (expiring after 30 days from initial enqueue/arm); Pi fails closed on wakes without falling back to `pi-wake-*`; `events inbox`, `events ack`, and `wake rollback` keep working offline. |
+| **Offline rollback (`wake rollback --consumer <C>` or `--all`)** | Works with Agent Wake completely absent or offline. Sets consumer `authority = 'alerts'`, bumps `authority_epoch`, advances `freshness_watermark_delivery_id` to current max delivery ID (so pre-rollback items never replay), skips unsent `wake_if_open` outbox rows from the rolled-back epoch, releases daemon keepalive once no consumers remain on Wake and shadow export is disabled, and preserves all watches and unread deliveries. |
+| **Downgrading the `agent-pr-alerts` CLI binary after v6 upgrade** | An older CLI binary (v0.3.1 / schema v5 or earlier) refuses to open a schema v6 `watch.sqlite3` with `unsupported watch database version 6`. In-place rollback uses `agent-pr-alerts wake rollback` on the v6 binary; downgrading the binary itself requires stopping the service and restoring the automatic pre-upgrade backup from `<state-dir>/backups/schema-5-*.sqlite3` (followed by `wake rotate-incarnation` if re-enabling export later). |
 
-- `wake_outbox` has no `ON DELETE CASCADE` from `events` or `deliveries`.
-- `Store::prune` protects source `events` referenced by `pending` outbox rows past Alerts' normal 7-day retention window so a multi-week Agent Wake outage never silently deletes undelivered outbox rows.
-- Pending rows older than 30 days (`OUTBOX_MAX_AGE`) transition explicitly to `status = 'expired'` with a diagnostic `last_error` recording the expiry reason (and preserving any prior retry error), unblocking source event pruning.
-- Settled receipts (`delivered`, `skipped`, `expired`, `failed_permanent`) are retained for 30 days (`OUTBOX_RETENTION`). If a caller requests `events show` for a delivery pruned after local retention whose outbox record remains, Alerts reports `"delivery not found for this consumer (expired after local retention)"`.
+## Atomic enqueue, idempotency, retention, and shadow mode
 
-## CLI controls and reversible rollback
+- **Idempotency key:** `pr-alerts:<store_incarnation>:delivery:<delivery_id>:<wake_consumer>` (at most ~207 bytes, within Agent Wake's 256-byte limit). Rotate with `agent-pr-alerts wake rotate-incarnation` after restoring an older backup.
+- **Shadow mode (`wake enable`):** exports non-cutover consumers to `shadow:<consumer>` with `requested_policy = 'inbox_only'` while leaving Alerts as wake authority.
+- **Pre-export gates (`attempts == 0`):** If a delivery is ACKed or its watch was explicitly removed before the first publish attempt, the outbox row is marked `skipped`. Terminal watch events (`closed`, `merged`, `expired`) are still exported.
+- **Retention & 30-day bounded outage:** `Store::prune` protects source `events` referenced by `pending` outbox rows past Alerts' normal 7-day retention window up to the 30-day `OUTBOX_MAX_AGE` expiry ceiling. Settled receipts are retained for 30 days (`OUTBOX_RETENTION`).
 
-- `agent-pr-alerts wake status [--json]` — read-only configuration, authority epoch, and outbox counts (never starts the daemon or mutates the database; reports `initialized: false` on uninitialized or pre-v5 databases).
-- `agent-pr-alerts wake outbox [--status ...] [--consumer ...] [--limit N] [--json]` — read-only inspection of outbox rows.
-- `agent-pr-alerts wake enable [--binary PATH] [--state-dir DIR] [--profile NAME] [--producer NS | --as-producer PROFILE] [--consumer-prefix PREFIX] [--json]` — enables non-waking shadow export.
-- `agent-pr-alerts wake disable [--json]` — immediately and reversibly stops new outbox enqueues and background export while leaving Alerts local delivery and existing outbox rows intact.
-- `agent-pr-alerts wake drain [--delivery-id ID] [--json]` — immediately attempts due pending rows in source order (ignoring backoff) or replays one `--delivery-id` idempotently. Respects `service stop` pause state.
-- `agent-pr-alerts wake rotate-incarnation [--json]` — rotates `store_incarnation` for future deliveries (recommended after restoring an older v5 backup).
+## CLI controls
+
+- `agent-pr-alerts wake status [--consumer <CONSUMER>] [--json]` — read-only configuration, authority state, per-consumer authority epochs, and outbox/ACK-sync counts.
+- `agent-pr-alerts wake cutover --consumer <CONSUMER> [--binary PATH] [--state-dir DIR] [--profile NAME] [--producer NS | --as-producer PROFILE] [--retarget] [--json]` — resolves `--binary` to a canonical path, preflights Agent Wake, and transfers wake authority for one consumer onto Agent Wake (`wake_if_open`). Pass `--retarget` only when intentionally changing target settings while consumers are already cut over.
+- `agent-pr-alerts wake rollback (--consumer <CONSUMER> | --all) [--json]` — offline-capable rollback to Alerts wake authority, preserving watches and unread backlog without replaying pre-rollback deliveries.
+- `agent-pr-alerts wake outbox [--status ...] [--consumer ...] [--limit N] [--json]` — read-only inspection of outbox and ACK-sync rows.
+- `agent-pr-alerts wake enable [--binary PATH] [--state-dir DIR] [--profile NAME] [--producer NS | --as-producer PROFILE] [--consumer-prefix PREFIX] [--retarget] [--json]` — enables non-waking `inbox_only` shadow export for non-cutover consumers.
+- `agent-pr-alerts wake disable [--json]` — disables shadow export (does not affect consumers already cut over via `wake cutover`; use `wake rollback` to return them to Alerts).
+- `agent-pr-alerts wake drain [--delivery-id ID] [--json]` — immediately drains due pending publish and ACK-sync rows in source order (or replays one `--delivery-id` idempotently).
+- `agent-pr-alerts wake rotate-incarnation [--json]` — rotates `store_incarnation` for future deliveries.

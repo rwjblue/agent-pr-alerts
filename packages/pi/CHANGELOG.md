@@ -5,6 +5,15 @@ tarball is published there. Some bundle versions never appear on npm.
 
 ## [Unreleased]
 
+### Added
+
+- Delegate Pi wake leasing, readiness deferral, self-comment echo release,
+  confirmation, Stop handling, and `/agent-pr-alerts wake status|recover` to
+  Agent Wake for consumers cut over via `agent-pr-alerts wake cutover`, without
+  creating local `pi-wake-*` files or losing inbox tools if Agent Wake is
+  temporarily unavailable.
+  ([#61](https://github.com/rwjblue/agent-pr-alerts/pull/61))
+
 ## [0.3.1] - 2026-12-15
 
 ### Added

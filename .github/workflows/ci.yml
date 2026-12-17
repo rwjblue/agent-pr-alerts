@@ -54,3 +54,27 @@ jobs:
         run: mise run release:accept-upgrade "$RUNNER_TEMP/upgrade-archives/a.tar.gz" "$RUNNER_TEMP/upgrade-archives/b.tar.gz" same-schema
       - name: Accept a schema migration
         run: mise run release:accept-upgrade "$RUNNER_TEMP/upgrade-archives/b.tar.gz" "$RUNNER_TEMP/upgrade-archives/c.tar.gz" next-schema
+
+  wake-interop:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: rwjblue/agent-wake
+          ref: a9f5f463e7aa7da8ba41de46d1a4e1ad6c092a1d
+          path: .ci-agent-wake
+          persist-credentials: false
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+      - name: Build agent-wake
+        working-directory: .ci-agent-wake
+        run: cargo build --locked
+      - name: Setup and build agent-pr-alerts
+        run: mise run setup && mise run build
+      - name: Run real agent-wake interop tests
+        env:
+          AGENT_WAKE_TEST_BIN: ${{ github.workspace }}/.ci-agent-wake/target/debug/agent-wake
+          AGENT_WAKE_REQUIRE_REAL_BIN: "1"
+        run: mise exec -- node --test test/wake-outbox.test.ts test/wake-cutover.test.ts

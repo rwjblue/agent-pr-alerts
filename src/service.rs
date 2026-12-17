@@ -8,7 +8,8 @@ use crate::{
     script,
     store::{OutboxAttemptAction, Store, Subscription},
     wake::{
-        self, DrainItemResult, DrainReport, OutboxEntry, OutboxStatus, PublishOutcome, WakeConfig,
+        self, AckOutcome, AckSyncStatus, DrainItemResult, DrainReport, OutboxEntry, OutboxStatus,
+        PublishOutcome, WakeConfig,
     },
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -237,8 +238,15 @@ async fn acquire_offline_writer(paths: &Paths, deadline: Instant) -> Result<(Fil
 
 /// Persist Wake export configuration reversibly, working whether the daemon is running,
 /// offline, or paused (never unpausing a stopped service).
-pub async fn configure_wake(paths: &Paths, config: WakeConfig) -> Result<Value> {
+pub async fn configure_wake(
+    paths: &Paths,
+    mut config: WakeConfig,
+    retarget: bool,
+) -> Result<Value> {
     config.validate()?;
+    if config.enabled {
+        config.try_canonicalize_binary();
+    }
     let deadline = Instant::now() + managed::foreground_wait();
     if let Ready::Serving(_) = managed::ensure_ready(paths, Start::Snapshot, deadline).await?
         && let Some(val) = request(
@@ -246,6 +254,7 @@ pub async fn configure_wake(paths: &Paths, config: WakeConfig) -> Result<Value> 
             Start::Never,
             Request::WakeConfigure {
                 config: config.clone(),
+                retarget,
             },
         )
         .await?
@@ -256,14 +265,123 @@ pub async fn configure_wake(paths: &Paths, config: WakeConfig) -> Result<Value> 
     if managed::hello(paths).await?.is_some() {
         drop(service);
         drop(launch);
-        if let Some(val) = request(paths, Start::Never, Request::WakeConfigure { config }).await? {
+        if let Some(val) = request(
+            paths,
+            Start::Never,
+            Request::WakeConfigure { config, retarget },
+        )
+        .await?
+        {
             return Ok(val);
         }
         bail!("service stopped before accepting wake configuration");
     }
     let db_path = managed::database(paths)?;
     let mut store = Store::open_managed(&db_path, protocol::generation())?;
-    let status = store.set_wake_config(&config, now())?;
+    let status = store.set_wake_config(&config, retarget, now())?;
+    drop(store);
+    drop(service);
+    drop(launch);
+    Ok(status)
+}
+
+/// Preflight Agent Wake and atomically cut over one consumer's wake authority to Agent Wake.
+pub async fn cutover_wake(
+    paths: &Paths,
+    to: &str,
+    mut config: WakeConfig,
+    retarget: bool,
+) -> Result<Value> {
+    named_consumer(to)?;
+    wake::consumer_id_for_cutover(to)?;
+    config.canonicalize_binary()?;
+    let preflight = wake::preflight(&config).await?;
+    let deadline = Instant::now() + managed::foreground_wait();
+    if let Ready::Serving(_) = managed::ensure_ready(paths, Start::Snapshot, deadline).await?
+        && let Some(mut val) = request(
+            paths,
+            Start::Never,
+            Request::WakeCutover {
+                consumer: to.to_owned(),
+                config: Some(config.clone()),
+                retarget,
+            },
+        )
+        .await?
+    {
+        val["preflight"] = serde_json::to_value(preflight)?;
+        return Ok(val);
+    }
+    let (launch, service) = acquire_offline_writer(paths, deadline).await?;
+    if managed::hello(paths).await?.is_some() {
+        drop(service);
+        drop(launch);
+        if let Some(mut val) = request(
+            paths,
+            Start::Never,
+            Request::WakeCutover {
+                consumer: to.to_owned(),
+                config: Some(config),
+                retarget,
+            },
+        )
+        .await?
+        {
+            val["preflight"] = serde_json::to_value(preflight)?;
+            return Ok(val);
+        }
+        bail!("service stopped before accepting wake cutover");
+    }
+    let db_path = managed::database(paths)?;
+    let mut store = Store::open_managed(&db_path, protocol::generation())?;
+    let mut status =
+        store.cutover_consumer(to, Some(&config), retarget, protocol::generation(), now())?;
+    status["preflight"] = serde_json::to_value(preflight)?;
+    drop(store);
+    drop(service);
+    drop(launch);
+    Ok(status)
+}
+
+/// Reversibly roll back wake authority from Agent Wake back to Agent PR Alerts.
+/// Works offline and never requires `agent-wake` to be installed or running.
+pub async fn rollback_wake(paths: &Paths, to: Option<&str>) -> Result<Value> {
+    if let Some(to) = to {
+        named_consumer(to)?;
+    }
+    let deadline = Instant::now() + managed::foreground_wait();
+    if let Ready::Serving(_) = managed::ensure_ready(paths, Start::Snapshot, deadline).await?
+        && let Some(val) = request(
+            paths,
+            Start::Never,
+            Request::WakeRollback {
+                consumer: to.map(str::to_owned),
+            },
+        )
+        .await?
+    {
+        return Ok(val);
+    }
+    let (launch, service) = acquire_offline_writer(paths, deadline).await?;
+    if managed::hello(paths).await?.is_some() {
+        drop(service);
+        drop(launch);
+        if let Some(val) = request(
+            paths,
+            Start::Never,
+            Request::WakeRollback {
+                consumer: to.map(str::to_owned),
+            },
+        )
+        .await?
+        {
+            return Ok(val);
+        }
+        bail!("service stopped before accepting wake rollback");
+    }
+    let db_path = managed::database(paths)?;
+    let mut store = Store::open_managed(&db_path, protocol::generation())?;
+    let status = store.rollback_consumer(to, now())?;
     drop(store);
     drop(service);
     drop(launch);
@@ -459,6 +577,40 @@ where
     Ok(())
 }
 
+async fn sync_ack_with_store<F>(
+    mut with_store: F,
+    config: &WakeConfig,
+    entry: &OutboxEntry,
+    report: &mut DrainReport,
+) -> Result<()>
+where
+    F: FnMut(&mut dyn FnMut(&mut Store) -> Result<()>) -> Result<()>,
+{
+    let (Some(incarnation), Some(wake_delivery_id)) = (
+        entry.wake_store_incarnation_id.as_deref(),
+        entry.wake_delivery_id,
+    ) else {
+        return Ok(());
+    };
+    report.ack_attempted += 1;
+    match wake::ack(config, incarnation, &entry.wake_consumer, wake_delivery_id).await {
+        AckOutcome::Synced => {
+            with_store(&mut |store| store.record_ack_synced(entry.id, now()))?;
+            report.ack_synced += 1;
+        }
+        AckOutcome::Retryable(err) => {
+            with_store(&mut |store| store.record_ack_retryable(entry.id, &err, now()))?;
+            report.ack_retryable_failures += 1;
+        }
+        AckOutcome::Permanent { code, message } => {
+            let full = format!("{code}: {message}");
+            with_store(&mut |store| store.record_ack_permanent_failure(entry.id, &full, now()))?;
+            report.ack_permanent_failures += 1;
+        }
+    }
+    Ok(())
+}
+
 async fn drain_store_outbox(
     store: &mut Store,
     config: &WakeConfig,
@@ -471,13 +623,28 @@ async fn drain_store_outbox(
             .outbox_by_delivery(id)?
             .with_context(|| format!("no wake outbox entry found for delivery {id}"))?;
         deliver_outbox_with_store(|f| f(store), config, entry.id, true, &mut report).await?;
-    } else if config.enabled {
+        if let Some(refreshed) = store.outbox_by_delivery(id)?
+            && refreshed.ack_sync_status == AckSyncStatus::Pending
+        {
+            sync_ack_with_store(|f| f(store), config, &refreshed, &mut report).await?;
+        }
+    } else {
+        let publish_enabled = config.enabled || store.has_cutover_consumers()?;
         let rows = store.due_outbox(now(), ignore_backoff, 100)?;
         for entry in rows {
+            if !publish_enabled && entry.attempts == 0 {
+                continue;
+            }
             deliver_outbox_with_store(|f| f(store), config, entry.id, false, &mut report).await?;
         }
+        let ack_rows = store.due_ack_syncs(now(), ignore_backoff, 100)?;
+        for entry in ack_rows {
+            sync_ack_with_store(|f| f(store), config, &entry, &mut report).await?;
+        }
     }
-    report.pending_remaining = store.outbox_counts()?.pending;
+    let counts = store.outbox_counts()?;
+    report.pending_remaining = counts.pending;
+    report.ack_pending_remaining = counts.ack_sync_pending;
     Ok(report)
 }
 
@@ -704,11 +871,30 @@ impl App {
                 &mut report,
             )
             .await?;
-        } else if config.enabled {
+            let refreshed = self.store()?.outbox_by_delivery(id)?;
+            if let Some(refreshed) = refreshed
+                && refreshed.ack_sync_status == AckSyncStatus::Pending
+            {
+                sync_ack_with_store(
+                    |f| {
+                        let mut db = self.store()?;
+                        f(&mut db)
+                    },
+                    &config,
+                    &refreshed,
+                    &mut report,
+                )
+                .await?;
+            }
+        } else {
+            let publish_enabled = config.enabled || self.store()?.has_cutover_consumers()?;
             let rows = self.store()?.due_outbox(now(), ignore_backoff, 100)?;
             for entry in rows {
                 if self.phase() != Phase::Ready {
                     break;
+                }
+                if !publish_enabled && entry.attempts == 0 {
+                    continue;
                 }
                 deliver_outbox_with_store(
                     |f| {
@@ -723,8 +909,27 @@ impl App {
                 .await?;
                 tokio::task::yield_now().await;
             }
+            let ack_rows = self.store()?.due_ack_syncs(now(), ignore_backoff, 100)?;
+            for entry in ack_rows {
+                if self.phase() != Phase::Ready {
+                    break;
+                }
+                sync_ack_with_store(
+                    |f| {
+                        let mut db = self.store()?;
+                        f(&mut db)
+                    },
+                    &config,
+                    &entry,
+                    &mut report,
+                )
+                .await?;
+                tokio::task::yield_now().await;
+            }
         }
-        report.pending_remaining = self.store()?.outbox_counts()?.pending;
+        let counts = self.store()?.outbox_counts()?;
+        report.pending_remaining = counts.pending;
+        report.ack_pending_remaining = counts.ack_sync_pending;
         Ok(report)
     }
 
@@ -734,10 +939,13 @@ impl App {
             if self.phase() != Phase::Ready {
                 break;
             }
-            match self
-                .store()
-                .and_then(|db| Ok((db.control()?.paused, db.wake_config()?.enabled)))
-            {
+            match self.store().and_then(|db| {
+                let paused = db.control()?.paused;
+                let active = db.wake_config()?.enabled
+                    || db.has_cutover_consumers()?
+                    || db.has_active_wake_outbox()?;
+                Ok((paused, active))
+            }) {
                 Ok((true, _)) | Ok((_, false)) => {
                     tokio::select! {
                         _ = self.wake_notify.notified() => {},
@@ -1013,6 +1221,7 @@ impl App {
             }
             Request::Ack { consumer, ids } => {
                 self.store()?.ack(&ids, &consumer, at)?;
+                self.wake_notify.notify_one();
                 self.changed();
                 Ok(json!({"acked":ids}))
             }
@@ -1051,11 +1260,35 @@ impl App {
                 self.lifecycle.notify_one();
                 Ok(json!({"stopped":true}))
             }
-            Request::WakeConfigure { config } => {
-                let status = self.store()?.set_wake_config(&config, now())?;
+            Request::WakeConfigure { config, retarget } => {
+                let status = self.store()?.set_wake_config(&config, retarget, now())?;
                 if config.enabled {
                     self.wake_notify.notify_one();
                 }
+                self.changed();
+                Ok(status)
+            }
+            Request::WakeCutover {
+                consumer,
+                config,
+                retarget,
+            } => {
+                let status = self.store()?.cutover_consumer(
+                    &consumer,
+                    config.as_ref(),
+                    retarget,
+                    protocol::generation(),
+                    now(),
+                )?;
+                self.wake_notify.notify_one();
+                self.changed();
+                Ok(status)
+            }
+            Request::WakeRollback { consumer } => {
+                let status = self
+                    .store()?
+                    .rollback_consumer(consumer.as_deref(), now())?;
+                self.wake_notify.notify_one();
                 self.changed();
                 Ok(status)
             }

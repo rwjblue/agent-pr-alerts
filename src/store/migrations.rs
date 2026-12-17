@@ -35,6 +35,7 @@ const STEPS: &[Step] = &[
         sql: include_str!("../../migrations/0005_wake_outbox.sql"),
         data: Some(seed_wake_outbox_state),
     },
+    Step::sql(include_str!("../../migrations/0006_wake_cutover.sql")),
 ];
 
 fn seed_wake_outbox_state(tx: &Transaction<'_>) -> HookResult {
@@ -172,11 +173,35 @@ fn check_schema(db: &Connection, schema: i64) -> Result<()> {
             wake_indexes == 3,
             "watch database is missing required wake outbox indexes"
         );
-        let valid_authority: bool = db.query_row(
-            "SELECT COUNT(*)=1 AND COALESCE(MIN(id=1 AND authority='alerts' AND authority_epoch>=1 AND freshness_watermark_delivery_id>=0 AND min_cutover_generation>=0),0) FROM wake_authority",
-            [],
-            |r| r.get(0),
-        )?;
+        let valid_authority: bool = if schema >= crate::wake::CUTOVER_SCHEMA {
+            db.prepare(
+                "SELECT o.authority_epoch,o.ack_sync_status,o.ack_sync_armed_at,o.ack_sync_attempts,
+                o.ack_sync_next_attempt_at,o.ack_synced_at,o.ack_sync_last_error,
+                c.consumer,c.authority,c.authority_epoch,c.freshness_watermark_delivery_id,c.updated_at
+                FROM wake_outbox o, wake_consumers c WHERE 0",
+            )
+            .context("watch database is missing wake cutover tables or columns")?;
+            let ack_index: i64 = db.query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND name='wake_outbox_ack_due'",
+                [],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                ack_index == 1,
+                "watch database is missing required wake_outbox_ack_due index"
+            );
+            db.query_row(
+                "SELECT COUNT(*)=1 AND COALESCE(MIN(id=1 AND authority IN ('alerts','mixed','wake') AND authority_epoch>=1 AND freshness_watermark_delivery_id>=0 AND min_cutover_generation>=0),0) FROM wake_authority",
+                [],
+                |r| r.get(0),
+            )?
+        } else {
+            db.query_row(
+                "SELECT COUNT(*)=1 AND COALESCE(MIN(id=1 AND authority='alerts' AND authority_epoch>=1 AND freshness_watermark_delivery_id>=0 AND min_cutover_generation>=0),0) FROM wake_authority",
+                [],
+                |r| r.get(0),
+            )?
+        };
         ensure!(valid_authority, "invalid wake_authority record");
         let has_incarnation: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM metadata WHERE key='store_incarnation' AND length(value)>0)",
@@ -724,5 +749,62 @@ mod tests {
             outbox_rows, 0,
             "migration must not retro-backfill pre-existing deliveries"
         );
+    }
+
+    #[test]
+    fn upgrade_from_schema_five_preserves_existing_watches_deliveries_and_shadow_outbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("watch.sqlite3");
+        let db = open_with(&path, 10, &STEPS[..5]).unwrap();
+        assert_eq!(version(&db).unwrap(), 5);
+        db.execute(
+            "INSERT INTO targets(id,target,generation,poll) VALUES('PR_1','{}',1,'{}')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO watches(target_id,consumer,registered,expires,until_rule,groups) VALUES('PR_1','pi:alpha',100,200,'terminal','[]')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO events(target_id,key,observed,fact) VALUES('PR_1','k1',111,'{}')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO deliveries(watch_id,event_id,consumer) VALUES(1,1,'pi:alpha')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO wake_outbox(
+                delivery_id,watch_id,event_id,consumer,wake_consumer,idempotency_key,
+                requested_policy,payload,status,attempts,next_attempt_at,created_at,updated_at,
+                settled_at,wake_store_incarnation_id,wake_delivery_id,wake_event_id
+            ) VALUES (
+                1,1,1,'pi:alpha','shadow:pi:alpha','pr-alerts:inc:delivery:1:shadow:pi:alpha',
+                'inbox_only','{}','delivered',1,111,111,111,112,'wake_inc_1',42,'ev_42'
+            )",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let upgraded = open(&path, 11).unwrap();
+        assert_eq!(version(&upgraded).unwrap(), SCHEMA);
+        let row: (i64, String, i64, String, i64) = upgraded
+            .query_row(
+                "SELECT delivery_id, requested_policy, authority_epoch, ack_sync_status, wake_delivery_id
+                 FROM wake_outbox WHERE id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (1, "inbox_only".into(), 1, "none".into(), 42));
+        let consumers: i64 = upgraded
+            .query_row("SELECT COUNT(*) FROM wake_consumers", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(consumers, 0);
     }
 }
