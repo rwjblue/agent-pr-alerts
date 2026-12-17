@@ -390,7 +390,7 @@ pub async fn publish(config: &WakeConfig, entry: &OutboxEntry) -> PublishOutcome
         "policy": HARD_POLICY,
         "event": entry.payload,
     });
-    let payload_bytes = match serde_json::to_vec(&frame) {
+    let mut payload_bytes = match serde_json::to_vec(&frame) {
         Ok(bytes) => bytes,
         Err(err) => {
             return PublishOutcome::Permanent {
@@ -399,6 +399,7 @@ pub async fn publish(config: &WakeConfig, entry: &OutboxEntry) -> PublishOutcome
             };
         }
     };
+    payload_bytes.push(b'\n');
 
     let mut cmd = Command::new(&config.binary);
     cmd.current_dir("/")
@@ -444,7 +445,6 @@ pub async fn publish(config: &WakeConfig, entry: &OutboxEntry) -> PublishOutcome
     if let Some(mut stdin) = child.stdin.take() {
         let write_result = timeout(PUBLISH_TIMEOUT, async {
             stdin.write_all(&payload_bytes).await?;
-            stdin.write_all(b"\n").await?;
             stdin.shutdown().await
         })
         .await;

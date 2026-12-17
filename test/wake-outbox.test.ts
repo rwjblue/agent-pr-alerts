@@ -102,97 +102,105 @@ for (let i = 0; i < args.length; i++) {
   else if (args[i] === "--as-producer" || args[i] === "--producer") producer = args[++i];
 }
 
-const raw = fs.readFileSync(0, "utf8").trim();
-const req = JSON.parse(raw);
+const chunks = [];
+process.stdin.on("data", chunk => chunks.push(chunk));
+process.stdin.on("end", () => {
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  const req = JSON.parse(raw);
 
-const mode = fs.existsSync(modePath) ? fs.readFileSync(modePath, "utf8").trim() : "ok";
-let state = fs.existsSync(statePath)
-  ? JSON.parse(fs.readFileSync(statePath, "utf8"))
-  : { store_incarnation_id: "wake_inc_test_001", next_id: 1, events: [], attempts: [] };
+  const mode = fs.existsSync(modePath) ? fs.readFileSync(modePath, "utf8").trim() : "ok";
+  let state = fs.existsSync(statePath)
+    ? JSON.parse(fs.readFileSync(statePath, "utf8"))
+    : { store_incarnation_id: "wake_inc_test_001", next_id: 1, events: [], attempts: [] };
 
-const leaked = ["GH_TOKEN", "GITHUB_TOKEN", "AGENT_PR_ALERTS_TOKEN", "WAKE_ENV_SENTINEL"].filter(k => process.env[k] !== undefined);
-state.attempts.push({
-  mode,
-  idempotency_key: req.idempotency_key,
-  consumer_id: req.consumer_id,
-  env_leaked: leaked,
-});
-
-function saveState(s) {
-  const tmp = statePath + "." + process.pid + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(s, null, 2));
-  fs.renameSync(tmp, statePath);
-}
-
-if (mode === "retryable") {
-  saveState(state);
-  process.stdout.write(JSON.stringify({
-    protocol_version: 1,
-    ok: false,
-    error: { code: "busy", retryable: true, message: "wake store temporarily unavailable" },
-  }) + "\\n");
-  process.exit(1);
-}
-
-if (mode === "permanent") {
-  saveState(state);
-  process.stdout.write(JSON.stringify({
-    protocol_version: 1,
-    ok: false,
-    error: { code: "invalid_request", retryable: false, message: "rejected by schema" },
-  }) + "\\n");
-  process.exit(1);
-}
-
-if (req.policy !== "inbox_only") {
-  process.stdout.write(JSON.stringify({
-    protocol_version: 1,
-    ok: false,
-    error: { code: "policy_denied", retryable: false, message: "shadow mode requires inbox_only" },
-  }) + "\\n");
-  process.exit(1);
-}
-
-let existing = state.events.find(e => e.idempotency_key === req.idempotency_key);
-let duplicate = false;
-if (existing) {
-  duplicate = true;
-} else {
-  const delivery_id = state.next_id++;
-  existing = {
-    delivery_id,
-    event_id: "ev_" + String(delivery_id).padStart(4, "0"),
+  const leaked = ["GH_TOKEN", "GITHUB_TOKEN", "AGENT_PR_ALERTS_TOKEN", "WAKE_ENV_SENTINEL"].filter(k => process.env[k] !== undefined);
+  state.attempts.push({
+    mode,
     idempotency_key: req.idempotency_key,
     consumer_id: req.consumer_id,
-    policy: req.policy,
-    producer,
-    profile,
-    state_dir: stateDir,
-    event: req.event,
-  };
-  state.events.push(existing);
-}
-saveState(state);
+    env_leaked: leaked,
+  });
 
-if (mode === "crash_after_commit") {
-  fs.writeFileSync(modePath, "ok\\n");
-  process.stderr.write("simulated crash after wake commit before receipt return\\n");
-  process.exit(70);
-}
+  function saveState(s) {
+    const tmp = statePath + "." + process.pid + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(s, null, 2));
+    fs.renameSync(tmp, statePath);
+  }
 
-const sha = crypto.createHash("sha256").update(JSON.stringify(req.event)).digest("hex");
-process.stdout.write(JSON.stringify({
-  protocol_version: 1,
-  ok: true,
-  store_incarnation_id: state.store_incarnation_id,
-  delivery_id: existing.delivery_id,
-  event_id: existing.event_id,
-  producer_namespace: producer,
-  requested_policy: req.policy,
-  effective_policy: "inbox_only",
-  canonical_sha256: sha,
-  duplicate,
-}) + "\\n");
+  if (mode === "retryable") {
+    saveState(state);
+    process.stdout.write(JSON.stringify({
+      protocol_version: 1,
+      ok: false,
+      error: { code: "busy", retryable: true, message: "wake store temporarily unavailable" },
+    }) + "\\n");
+    process.exitCode = 1;
+    return;
+  }
+
+  if (mode === "permanent") {
+    saveState(state);
+    process.stdout.write(JSON.stringify({
+      protocol_version: 1,
+      ok: false,
+      error: { code: "invalid_request", retryable: false, message: "rejected by schema" },
+    }) + "\\n");
+    process.exitCode = 1;
+    return;
+  }
+
+  if (req.policy !== "inbox_only") {
+    process.stdout.write(JSON.stringify({
+      protocol_version: 1,
+      ok: false,
+      error: { code: "policy_denied", retryable: false, message: "shadow mode requires inbox_only" },
+    }) + "\\n");
+    process.exitCode = 1;
+    return;
+  }
+
+  let existing = state.events.find(e => e.idempotency_key === req.idempotency_key);
+  let duplicate = false;
+  if (existing) {
+    duplicate = true;
+  } else {
+    const delivery_id = state.next_id++;
+    existing = {
+      delivery_id,
+      event_id: "ev_" + String(delivery_id).padStart(4, "0"),
+      idempotency_key: req.idempotency_key,
+      consumer_id: req.consumer_id,
+      policy: req.policy,
+      producer,
+      profile,
+      state_dir: stateDir,
+      event: req.event,
+    };
+    state.events.push(existing);
+  }
+  saveState(state);
+
+  if (mode === "crash_after_commit") {
+    fs.writeFileSync(modePath, "ok\\n");
+    process.stderr.write("simulated crash after wake commit before receipt return\\n");
+    process.exitCode = 70;
+    return;
+  }
+
+  const sha = crypto.createHash("sha256").update(JSON.stringify(req.event)).digest("hex");
+  process.stdout.write(JSON.stringify({
+    protocol_version: 1,
+    ok: true,
+    store_incarnation_id: state.store_incarnation_id,
+    delivery_id: existing.delivery_id,
+    event_id: existing.event_id,
+    producer_namespace: producer,
+    requested_policy: req.policy,
+    effective_policy: "inbox_only",
+    canonical_sha256: sha,
+    duplicate,
+  }) + "\\n");
+});
 `,
   );
   await chmod(scriptPath, 0o700);
