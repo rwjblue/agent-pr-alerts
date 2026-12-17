@@ -5,6 +5,15 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Opt in to a durable, reversible, non-waking (`inbox_only`) Agent Wake shadow
+  outbox with `agent-pr-alerts wake enable|disable|status|outbox|drain` so newly
+  committed non-script alerts are atomically recorded locally and handed off to
+  a separate Agent Wake store under isolated `shadow:<consumer>` recipients
+  without duplicate wakes or losing alerts during temporary Agent Wake outages.
+  ([#60](https://github.com/rwjblue/agent-pr-alerts/pull/60))
+
 ## [0.3.1] - 2026-12-15
 
 ### Added
