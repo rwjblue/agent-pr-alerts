@@ -255,9 +255,9 @@ test("explicit non-admission permits retry, but a lost mutation reply never does
   // The executing CLI cannot read this schema. A compatible newer daemon
   // supplies the pause token over the socket instead.
   const db = new DatabaseSync(join(dir, "watch.sqlite3"));
-  db.exec("PRAGMA user_version=5");
+  db.exec("PRAGMA user_version=99");
   db.close();
-  const hello: Hello = { generation: 21, instance: "fake-instance", phase: "ready", release: "test", schema: 5, rpc: [2], pause_epoch: 7 };
+  const hello: Hello = { generation: 21, instance: "fake-instance", phase: "ready", release: "test", schema: 99, rpc: [2], pause_epoch: 7 };
   let sent = 0;
   const server = createServer(socket => {
     createInterface({ input: socket }).once("line", line => {

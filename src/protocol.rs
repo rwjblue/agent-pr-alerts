@@ -1,4 +1,7 @@
-use crate::model::{Delivery, Group, Until};
+use crate::{
+    model::{Delivery, Group, Until},
+    wake::WakeConfig,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -151,6 +154,14 @@ pub enum Request {
     Status,
     Resume,
     Stop,
+    WakeConfigure {
+        config: WakeConfig,
+    },
+    WakeDrain {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_id: Option<i64>,
+    },
+    WakeRotateIncarnation,
 }
 
 #[derive(Serialize, Deserialize)]

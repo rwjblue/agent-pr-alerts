@@ -6,7 +6,10 @@ use crate::{
         self, ControlEnvelope, ControlReply, ControlRequest, Envelope, Frame, Hello, Phase, Request,
     },
     script,
-    store::{Store, Subscription},
+    store::{OutboxAttemptAction, Store, Subscription},
+    wake::{
+        self, DrainItemResult, DrainReport, OutboxEntry, OutboxStatus, PublishOutcome, WakeConfig,
+    },
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
@@ -165,6 +168,319 @@ pub async fn inbox_snapshot(paths: &Paths, to: &str, after: Option<i64>) -> Resu
     )?)?)
 }
 
+/// Inspect Wake outbox configuration, authority, and counts without starting the service.
+pub fn wake_status(paths: &Paths) -> Result<Value> {
+    if managed::saved(paths)?.is_none() {
+        return Ok(json!({
+            "enabled": false,
+            "initialized": false,
+            "policy_ceiling": wake::HARD_POLICY,
+            "config": WakeConfig::default(),
+            "counts": wake::OutboxCounts::default(),
+        }));
+    }
+    let db = crate::store::migrations::open_read(&managed::database(paths)?)?;
+    Ok(Store::read_wake_status(db)?.unwrap_or_else(|| {
+        json!({
+            "enabled": false,
+            "initialized": false,
+            "policy_ceiling": wake::HARD_POLICY,
+            "config": WakeConfig::default(),
+            "counts": wake::OutboxCounts::default(),
+        })
+    }))
+}
+
+/// Inspect Wake outbox entries read-only without starting the service.
+pub fn wake_outbox(
+    paths: &Paths,
+    status: Option<OutboxStatus>,
+    to: Option<&str>,
+    limit: u32,
+) -> Result<Vec<OutboxEntry>> {
+    if let Some(to) = to {
+        consumer(to)?;
+    }
+    if managed::saved(paths)?.is_none() {
+        return Ok(Vec::new());
+    }
+    let db = crate::store::migrations::open_read(&managed::database(paths)?)?;
+    Store::read_wake_outbox(db, status, to, limit)
+}
+
+async fn acquire_offline_writer(paths: &Paths, deadline: Instant) -> Result<(File, File)> {
+    paths.prepare()?;
+    let lock_path = paths.state.join("launch.lock");
+    loop {
+        ensure!(
+            Instant::now() < deadline,
+            "service is still updating or starting; request was not sent"
+        );
+        let launch = lock_file(&lock_path)?;
+        match launch.try_lock() {
+            Ok(()) => {
+                let service = lock_file(&paths.state.join("service.lock"))?;
+                match service.try_lock() {
+                    Ok(()) => return Ok((launch, service)),
+                    Err(TryLockError::WouldBlock) => {
+                        drop(launch);
+                        managed::backoff().await;
+                    }
+                    Err(TryLockError::Error(err)) => return Err(err.into()),
+                }
+            }
+            Err(TryLockError::WouldBlock) => managed::backoff().await,
+            Err(TryLockError::Error(err)) => return Err(err.into()),
+        }
+    }
+}
+
+/// Persist Wake export configuration reversibly, working whether the daemon is running,
+/// offline, or paused (never unpausing a stopped service).
+pub async fn configure_wake(paths: &Paths, config: WakeConfig) -> Result<Value> {
+    config.validate()?;
+    let deadline = Instant::now() + managed::foreground_wait();
+    if let Ready::Serving(_) = managed::ensure_ready(paths, Start::Snapshot, deadline).await?
+        && let Some(val) = request(
+            paths,
+            Start::Never,
+            Request::WakeConfigure {
+                config: config.clone(),
+            },
+        )
+        .await?
+    {
+        return Ok(val);
+    }
+    let (launch, service) = acquire_offline_writer(paths, deadline).await?;
+    if managed::hello(paths).await?.is_some() {
+        drop(service);
+        drop(launch);
+        if let Some(val) = request(paths, Start::Never, Request::WakeConfigure { config }).await? {
+            return Ok(val);
+        }
+        bail!("service stopped before accepting wake configuration");
+    }
+    let db_path = managed::database(paths)?;
+    let mut store = Store::open_managed(&db_path, protocol::generation())?;
+    let status = store.set_wake_config(&config, now())?;
+    drop(store);
+    drop(service);
+    drop(launch);
+    Ok(status)
+}
+
+/// Rotate the persisted `store_incarnation` token so subsequent newly created deliveries
+/// (for example after restoring an older v5 backup whose `deliveries` AUTOINCREMENT
+/// reissues prior IDs) get fresh idempotency keys and do not collide with prior receipts.
+/// Already-enqueued outbox rows keep their frozen idempotency keys.
+pub async fn rotate_wake_incarnation(paths: &Paths) -> Result<Value> {
+    let deadline = Instant::now() + managed::foreground_wait();
+    if let Ready::Serving(_) = managed::ensure_ready(paths, Start::Snapshot, deadline).await?
+        && let Some(val) = request(paths, Start::Never, Request::WakeRotateIncarnation).await?
+    {
+        return Ok(val);
+    }
+    let (launch, service) = acquire_offline_writer(paths, deadline).await?;
+    if managed::hello(paths).await?.is_some() {
+        drop(service);
+        drop(launch);
+        if let Some(val) = request(paths, Start::Never, Request::WakeRotateIncarnation).await? {
+            return Ok(val);
+        }
+        bail!("service stopped before rotating wake store incarnation");
+    }
+    let db_path = managed::database(paths)?;
+    let mut store = Store::open_managed(&db_path, protocol::generation())?;
+    let status = store.rotate_store_incarnation()?;
+    drop(store);
+    drop(service);
+    drop(launch);
+    Ok(status)
+}
+
+/// Trigger an immediate outbox delivery attempt (ignoring backoff).
+/// When `delivery_id` is supplied, replays that outbox row's frozen handoff idempotently.
+pub async fn drain_wake(paths: &Paths, delivery_id: Option<i64>) -> Result<DrainReport> {
+    let deadline = Instant::now() + managed::foreground_wait();
+    if let Ready::Serving(_) = managed::ensure_ready(paths, Start::Snapshot, deadline).await?
+        && let Some(val) = request(paths, Start::Never, Request::WakeDrain { delivery_id }).await?
+    {
+        return Ok(serde_json::from_value(val)?);
+    }
+    if paths.stopped() {
+        bail!("service was stopped; use service start to resume it");
+    }
+    if !paths.exists() {
+        ensure!(
+            delivery_id.is_none(),
+            "no wake outbox entry found for delivery {}",
+            delivery_id.unwrap_or_default()
+        );
+        return Ok(DrainReport::default());
+    }
+    let (launch, service) = acquire_offline_writer(paths, deadline).await?;
+    if managed::hello(paths).await?.is_some() {
+        drop(service);
+        drop(launch);
+        let val = request(paths, Start::Never, Request::WakeDrain { delivery_id })
+            .await?
+            .context("service stopped before completing wake drain")?;
+        return Ok(serde_json::from_value(val)?);
+    }
+    let db_path = managed::database(paths)?;
+    let mut store = Store::open_managed(&db_path, protocol::generation())?;
+    if store.control()?.paused {
+        bail!("service was stopped; use service start to resume it");
+    }
+    let config = store.wake_config()?;
+    let report = drain_store_outbox(&mut store, &config, delivery_id, true).await?;
+    drop(store);
+    drop(service);
+    drop(launch);
+    Ok(report)
+}
+
+async fn deliver_outbox_with_store<F>(
+    mut with_store: F,
+    config: &WakeConfig,
+    outbox_id: i64,
+    force_republish: bool,
+    report: &mut DrainReport,
+) -> Result<()>
+where
+    F: FnMut(&mut dyn FnMut(&mut Store) -> Result<()>) -> Result<()>,
+{
+    let mut prepared: Option<OutboxAttemptAction> = None;
+    with_store(&mut |store| {
+        prepared = Some(store.prepare_outbox_attempt(outbox_id, now(), force_republish)?);
+        Ok(())
+    })?;
+    match prepared.expect("prepare_outbox_attempt populated action") {
+        OutboxAttemptAction::NotFound => return Ok(()),
+        OutboxAttemptAction::AlreadySettled(_) => return Ok(()),
+        OutboxAttemptAction::Skipped { entry, reason } => {
+            report.attempted += 1;
+            report.skipped += 1;
+            report.results.push(DrainItemResult {
+                outbox_id: entry.id,
+                delivery_id: entry.delivery_id,
+                wake_consumer: entry.wake_consumer,
+                idempotency_key: entry.idempotency_key,
+                status: OutboxStatus::Skipped,
+                wake_delivery_id: None,
+                wake_event_id: None,
+                wake_store_incarnation_id: None,
+                duplicate: None,
+                error: Some(reason),
+            });
+        }
+        OutboxAttemptAction::Expired { entry, reason } => {
+            report.attempted += 1;
+            report.expired += 1;
+            report.results.push(DrainItemResult {
+                outbox_id: entry.id,
+                delivery_id: entry.delivery_id,
+                wake_consumer: entry.wake_consumer,
+                idempotency_key: entry.idempotency_key,
+                status: OutboxStatus::Expired,
+                wake_delivery_id: None,
+                wake_event_id: None,
+                wake_store_incarnation_id: None,
+                duplicate: None,
+                error: Some(reason),
+            });
+        }
+        OutboxAttemptAction::Send(entry) => {
+            report.attempted += 1;
+            match wake::publish(config, &entry).await {
+                PublishOutcome::Delivered(receipt) => {
+                    let mut settled: Option<OutboxEntry> = None;
+                    with_store(&mut |store| {
+                        settled = Some(store.record_outbox_delivered(entry.id, &receipt, now())?);
+                        Ok(())
+                    })?;
+                    let settled = settled.expect("record_outbox_delivered populated entry");
+                    report.delivered += 1;
+                    if receipt.duplicate {
+                        report.duplicates += 1;
+                    }
+                    report.results.push(DrainItemResult {
+                        outbox_id: settled.id,
+                        delivery_id: settled.delivery_id,
+                        wake_consumer: settled.wake_consumer,
+                        idempotency_key: settled.idempotency_key,
+                        status: OutboxStatus::Delivered,
+                        wake_delivery_id: Some(receipt.delivery_id),
+                        wake_event_id: Some(receipt.event_id),
+                        wake_store_incarnation_id: Some(receipt.store_incarnation_id),
+                        duplicate: Some(receipt.duplicate),
+                        error: None,
+                    });
+                }
+                PublishOutcome::Retryable(err) => {
+                    with_store(&mut |store| store.record_outbox_retryable(entry.id, &err, now()))?;
+                    report.retryable_failures += 1;
+                    report.results.push(DrainItemResult {
+                        outbox_id: entry.id,
+                        delivery_id: entry.delivery_id,
+                        wake_consumer: entry.wake_consumer,
+                        idempotency_key: entry.idempotency_key,
+                        status: entry.status,
+                        wake_delivery_id: entry.wake_delivery_id,
+                        wake_event_id: entry.wake_event_id,
+                        wake_store_incarnation_id: entry.wake_store_incarnation_id,
+                        duplicate: None,
+                        error: Some(err),
+                    });
+                }
+                PublishOutcome::Permanent { code, message } => {
+                    let full = format!("{code}: {message}");
+                    with_store(&mut |store| {
+                        store.record_outbox_permanent_failure(entry.id, &full, now())
+                    })?;
+                    report.permanent_failures += 1;
+                    report.results.push(DrainItemResult {
+                        outbox_id: entry.id,
+                        delivery_id: entry.delivery_id,
+                        wake_consumer: entry.wake_consumer,
+                        idempotency_key: entry.idempotency_key,
+                        status: OutboxStatus::FailedPermanent,
+                        wake_delivery_id: None,
+                        wake_event_id: None,
+                        wake_store_incarnation_id: None,
+                        duplicate: None,
+                        error: Some(full),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn drain_store_outbox(
+    store: &mut Store,
+    config: &WakeConfig,
+    delivery_id: Option<i64>,
+    ignore_backoff: bool,
+) -> Result<DrainReport> {
+    let mut report = DrainReport::default();
+    if let Some(id) = delivery_id {
+        let entry = store
+            .outbox_by_delivery(id)?
+            .with_context(|| format!("no wake outbox entry found for delivery {id}"))?;
+        deliver_outbox_with_store(|f| f(store), config, entry.id, true, &mut report).await?;
+    } else if config.enabled {
+        let rows = store.due_outbox(now(), ignore_backoff, 100)?;
+        for entry in rows {
+            deliver_outbox_with_store(|f| f(store), config, entry.id, false, &mut report).await?;
+        }
+    }
+    report.pending_remaining = store.outbox_counts()?.pending;
+    Ok(report)
+}
+
 fn lock_file(path: &Path) -> Result<File> {
     Ok(OpenOptions::new()
         .read(true)
@@ -258,6 +574,8 @@ pub(crate) struct App {
     drain_peer: Mutex<Option<UnixStream>>,
     poll: OnceLock<tokio::task::AbortHandle>,
     scripts: mpsc::Sender<i64>,
+    wake_notify: Notify,
+    wake_drain_lock: tokio::sync::Mutex<()>,
     hello: Hello,
     state: PathBuf,
 }
@@ -345,9 +663,9 @@ impl App {
         complete: bool,
         at: i64,
     ) -> Result<()> {
-        let scripts = self.store()?.save(job, facts, terminal, complete, at)?;
+        let outcome = self.store()?.save(job, facts, terminal, complete, at)?;
         let mut skipped = 0;
-        for id in scripts {
+        for id in outcome.scripts {
             if self.scripts.try_send(id).is_err() {
                 skipped += 1;
             }
@@ -355,8 +673,101 @@ impl App {
         if skipped != 0 {
             eprintln!("agent-pr-alerts: script queue full; {skipped} deliveries left unread");
         }
+        if outcome.wake_enqueued > 0 {
+            self.wake_notify.notify_one();
+        }
         self.changed();
         Ok(())
+    }
+
+    async fn drain_wake_outbox(
+        &self,
+        delivery_id: Option<i64>,
+        ignore_backoff: bool,
+    ) -> Result<DrainReport> {
+        let _guard = self.wake_drain_lock.lock().await;
+        let config = self.store()?.wake_config()?;
+        let mut report = DrainReport::default();
+        if let Some(id) = delivery_id {
+            let entry = self
+                .store()?
+                .outbox_by_delivery(id)?
+                .with_context(|| format!("no wake outbox entry found for delivery {id}"))?;
+            deliver_outbox_with_store(
+                |f| {
+                    let mut db = self.store()?;
+                    f(&mut db)
+                },
+                &config,
+                entry.id,
+                true,
+                &mut report,
+            )
+            .await?;
+        } else if config.enabled {
+            let rows = self.store()?.due_outbox(now(), ignore_backoff, 100)?;
+            for entry in rows {
+                if self.phase() != Phase::Ready {
+                    break;
+                }
+                deliver_outbox_with_store(
+                    |f| {
+                        let mut db = self.store()?;
+                        f(&mut db)
+                    },
+                    &config,
+                    entry.id,
+                    false,
+                    &mut report,
+                )
+                .await?;
+                tokio::task::yield_now().await;
+            }
+        }
+        report.pending_remaining = self.store()?.outbox_counts()?.pending;
+        Ok(report)
+    }
+
+    async fn export_wake_outbox(&self) {
+        let mut changes = self.changes.subscribe();
+        loop {
+            if self.phase() != Phase::Ready {
+                break;
+            }
+            match self
+                .store()
+                .and_then(|db| Ok((db.control()?.paused, db.wake_config()?.enabled)))
+            {
+                Ok((true, _)) | Ok((_, false)) => {
+                    tokio::select! {
+                        _ = self.wake_notify.notified() => {},
+                        res = changes.changed() => if res.is_err() { break; },
+                    }
+                    continue;
+                }
+                Ok((false, true)) => {}
+                Err(err) => {
+                    eprintln!("agent-pr-alerts: wake outbox state check failed: {err:#}");
+                    sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            }
+            if let Err(err) = self.drain_wake_outbox(None, false).await {
+                eprintln!("agent-pr-alerts: wake outbox export failed: {err:#}");
+            }
+            let wait = match self.store().and_then(|db| db.next_outbox_due()) {
+                Ok(Some(due)) => {
+                    let delta = (due - now()).clamp(0, 5) as u64;
+                    Duration::from_millis((delta * 1000).max(150))
+                }
+                _ => Duration::from_secs(5),
+            };
+            tokio::select! {
+                _ = self.wake_notify.notified() => {},
+                res = changes.changed() => if res.is_err() { break; },
+                _ = sleep(wait) => {},
+            }
+        }
     }
 
     async fn dispatch_scripts(&self, mut queue: mpsc::Receiver<i64>) {
@@ -623,8 +1034,9 @@ impl App {
                     }
                     row
                 }).collect::<Vec<_>>();
+                let wake_export = db.wake_status()?;
                 Ok(
-                    json!({"running":true,"pid":std::process::id(),"version":env!("CARGO_PKG_VERSION"),"state_dir":self.state,"active_watches":db.active(None,at)?,"targets":jobs.len(),"rate":rate,"coverage":coverage}),
+                    json!({"running":true,"pid":std::process::id(),"version":env!("CARGO_PKG_VERSION"),"state_dir":self.state,"active_watches":db.active(None,at)?,"targets":jobs.len(),"rate":rate,"coverage":coverage,"wake_export":wake_export}),
                 )
             }
             Request::Stop => {
@@ -638,6 +1050,23 @@ impl App {
                 self.changed();
                 self.lifecycle.notify_one();
                 Ok(json!({"stopped":true}))
+            }
+            Request::WakeConfigure { config } => {
+                let status = self.store()?.set_wake_config(&config, now())?;
+                if config.enabled {
+                    self.wake_notify.notify_one();
+                }
+                self.changed();
+                Ok(status)
+            }
+            Request::WakeDrain { delivery_id } => {
+                let report = self.drain_wake_outbox(delivery_id, true).await?;
+                Ok(serde_json::to_value(report)?)
+            }
+            Request::WakeRotateIncarnation => {
+                let status = self.store()?.rotate_store_incarnation()?;
+                self.changed();
+                Ok(status)
             }
             Request::Follow { .. } => bail!("follow requires a streaming connection"),
         }
@@ -818,7 +1247,10 @@ async fn handle(app: Arc<App>, mut stream: UnixStream) -> Result<()> {
                 .await;
             }
         }
-        Request::Status | Request::Stop => (),
+        Request::Status
+        | Request::Stop
+        | Request::WakeConfigure { .. }
+        | Request::WakeRotateIncarnation => (),
         _ if app.paused()? => {
             return protocol::send(
                 &mut stream,
@@ -952,12 +1384,18 @@ async fn run_owned(
         drain_peer: Mutex::new(None),
         poll: OnceLock::new(),
         scripts,
+        wake_notify: Notify::new(),
+        wake_drain_lock: tokio::sync::Mutex::new(()),
         hello,
         state: paths.state,
     });
     let dispatcher = {
         let app = app.clone();
         tokio::spawn(async move { app.dispatch_scripts(script_queue).await })
+    };
+    let wake_exporter = {
+        let app = app.clone();
+        tokio::spawn(async move { app.export_wake_outbox().await })
     };
     let mut poll = tokio::spawn(poller::run(app.clone()));
     app.poll
@@ -966,7 +1404,7 @@ async fn run_owned(
     if let Some(boot) = boot.take() {
         boot.finish(Startup::Ready { hello: app.hello() });
     }
-    drop(launch);
+    managed::release_launch_lock(launch, detached);
     let mut poll_done = false;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut idle_since = None;
@@ -992,8 +1430,14 @@ async fn run_owned(
             _=term.recv()=>break Ok(()),
             _=int.recv()=>break Ok(()),
             _=tick.tick()=>{
-                match app.store().and_then(|db| db.active(None, now())) {
-                    Ok(0) if app.in_flight.load(Ordering::Relaxed) == 0 => {
+                match app
+                    .store()
+                    .and_then(|db| Ok((db.active(None, now())?, db.has_active_wake_outbox()?)))
+                {
+                    Ok((0, false))
+                        if app.in_flight.load(Ordering::Relaxed) == 0
+                            && app.wake_drain_lock.try_lock().is_ok() =>
+                    {
                         if idle_since.get_or_insert_with(Instant::now).elapsed() >= IDLE { break Ok(()); }
                     }
                     Ok(_) => idle_since = None,
@@ -1011,6 +1455,8 @@ async fn run_owned(
     }
     dispatcher.abort();
     let _ = dispatcher.await;
+    wake_exporter.abort();
+    let _ = wake_exporter.await;
     // A clean control frame keeps clients from mistaking idle shutdown for a crash.
     let _ = timeout(Duration::from_millis(350), async {
         while connections.join_next().await.is_some() {}
@@ -1047,6 +1493,9 @@ async fn dispatch(
             | Request::Ack { .. }
             | Request::Resume
             | Request::Stop
+            | Request::WakeConfigure { .. }
+            | Request::WakeDrain { .. }
+            | Request::WakeRotateIncarnation
     );
     let resume = matches!(
         request,
@@ -1078,6 +1527,15 @@ async fn dispatch(
             !matches!(envelope.request, Request::AddScript { .. })
                 || hello.schema >= script::SCHEMA,
             "serving daemon does not support script watches; request was not sent"
+        );
+        ensure!(
+            !matches!(
+                envelope.request,
+                Request::WakeConfigure { .. }
+                    | Request::WakeDrain { .. }
+                    | Request::WakeRotateIncarnation
+            ) || hello.schema >= wake::SCHEMA,
+            "serving daemon does not support wake outbox export; request was not sent"
         );
         let Some(stream) = timeout(
             deadline.saturating_duration_since(Instant::now()),
@@ -1227,5 +1685,11 @@ pub async fn status(paths: &Paths) -> Result<Value> {
     value["phase"] = phase;
     value["explicitly_stopped"] = json!(paths.stopped());
     value["state_dir"] = json!(paths.state);
+    if value.get("wake_export").is_none()
+        && matches!(managed::saved(paths), Ok(Some(_)))
+        && let Ok(wake) = wake_status(paths)
+    {
+        value["wake_export"] = wake;
+    }
     Ok(value)
 }
